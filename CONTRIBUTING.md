@@ -34,11 +34,12 @@ benchstat old.txt new.txt
 | `htest` | in-process test client; imports `testing`, so production code never imports it |
 | `internal/media` | media type parsing and `Accept` negotiation (RFC 9110) |
 | `internal/serverfield` | router-owned fields and merging Vary |
-| `internal/httpresponse` | final status classification, and started and aborted state across response writers |
+| `internal/httpresponse` | response recording, final status classification, and started and aborted state across response writers |
 
 Within `h`, each file owns one capability:
 
-- `router.go`: registration, building, `Handle`, `Fallback`
+- `router.go`: registration, building, request measurements, `Handle`, `Fallback`
+- `static.go`: static file registration and delivery
 - `adapter.go`: one endpoint request
 - `resolve.go`: errors to problems
 - `body.go`: body limits and deadlines
@@ -51,7 +52,7 @@ Tests sit next to the capability they check. `contracts_test.go` holds regressio
 
 ## Keep these rules
 
-The library does not panic on a caller mistake. Registration records a setup error, and request-time mistakes become problems reported to `OnError`. The panics left are `http.ErrAbortHandler`, re-panics of it, and a panic in `OnError`, which crosses the recovery boundaries as `observerPanic` and leaves the handler with its original value. `http.ErrAbortHandler` is net/http's documented way to abort a started response.
+The library does not panic on a caller mistake. Registration records a setup error, and request-time mistakes become problems reported to `OnError`. A panic in the outermost `OnRequest` callback propagates directly to the server. The other panics are `http.ErrAbortHandler`, re-panics of it, and a panic in `OnError`, which crosses the recovery boundaries as `observerPanic` and leaves the handler with its original value. `http.ErrAbortHandler` is net/http's documented way to abort a started response.
 
 Errors keep their context. Wrap with `%w`, and never swallow an error. A failure that cannot be answered goes to `OnError`.
 
@@ -71,10 +72,11 @@ Each stateful value has one owner. Update this table when you add a state or a t
 |---|---|---|
 | Router | registering, then built by the first `Handler` or `Routes` call | `core.served`, nil while registering |
 | Group | usable, or broken by a bad prefix or option | `Router.broken` |
-| Response | not started, then started by a final status, a body byte, a successful flush or a hijack; 1xx except 101 leaves it not started; a failure after that aborts it | `trackingWriter.Started` and `Aborted` |
-| Connection | carrying the response, then failed by the first write or flush error | `trackingWriter.writeErr`, decided by `trackingWriter.connectionLost` |
+| Response | a final status, Write, successful hijack or flush other than an unsupported one starts the response. A transport flush may have committed headers even on failure. Subsequent errors abort the response | `trackingWriter.Started` and `Aborted` |
+| Connection | the first write or transport flush error is retained for classification. An unsupported flush leaves it unchanged | `trackingWriter.writeErr`, decided by `trackingWriter.connectionLost` |
 | Route inventory | derived at installation, frozen with the mux | `served.routes` |
-| Access recorder | no status, then first final status, with hijack tracked separately | `mw.Recorder` |
+| Response recorder | no status, then first final status or permanently unknown if a transport flush failed first. Hijack is tracked separately | `internal/httpresponse.Recorder`, exposed as `mw.Recorder` |
+| Request measurement | when configured, starts before CORS, captures the initial explicit route if matched and calls the observer once on exit | `core.wrap` |
 | Admission slot | available, occupied until handler exit, released on return or panic | each `mw.Limit` instance |
 | Gzip writer | undecided, then identity or compressing, closed on normal completion | `mw.Gzip` reuses detached compressors only after successful close |
 | Spill writer | buffering, then streaming past `SpillAt` or on flush | derived from the response's state |

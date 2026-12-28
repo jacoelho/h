@@ -17,6 +17,8 @@ func(ctx context.Context, req h.Request[In]) (h.Response[Out], error)
 | [Read bodies](docs/guide.md#read-forms-uploads-and-sequences) | JSON, plain text, forms, file uploads, raw bytes, and long sequences read one element at a time |
 | [Read parameters](docs/guide.md#read-path-query-and-header-values) | typed path, query and header values, with all missing or malformed values reported together |
 | [Write responses](docs/guide.md#stream-a-response) | [the media type the client accepts](docs/guide.md#set-limits-and-media-types), streamed JSON arrays, NDJSON (one JSON value per line) after you register its codec, and content types of your own |
+| [Serve static files](docs/guide.md#serve-static-files) | directory indexes, byte ranges and conditional requests from an `fs.FS` |
+| [Record request metrics](docs/guide.md#record-custom-metrics) | one callback per request with route, status, bytes, duration, abort and hijack information |
 | [Answer errors](docs/guide.md#translate-errors-into-problems) | mappings from your Go errors to HTTP problems |
 | [Protect routes](docs/guide.md#accept-requests-from-browsers) | protection against cross-site request forgery, on by default for every route, and CORS for the origins you trust |
 | [Limit requests](docs/guide.md#set-limits-and-media-types) | limits on body size, form memory and response buffering |

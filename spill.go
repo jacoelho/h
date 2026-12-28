@@ -2,10 +2,10 @@ package h
 
 import (
 	"bytes"
-	"errors"
-	"net/http"
 	"strconv"
 	"sync"
+
+	"github.com/jacoelho/h/internal/httpresponse"
 )
 
 // spillBuffers holds buffers of at most maxPooledSpill bytes, so a router
@@ -51,7 +51,7 @@ func (s *spillWriter) Flush() error {
 	if err := s.commit(); err != nil {
 		return err
 	}
-	if err := s.x.tw.FlushError(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	if err := s.x.tw.FlushError(); err != nil && httpresponse.FlushStarted(err) {
 		return err
 	}
 	return nil

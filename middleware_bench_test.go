@@ -41,13 +41,13 @@ func BenchmarkMiddleware(b *testing.B) {
 		{"pass", []h.Middleware{passThrough}},
 		{"disabled-log", []h.Middleware{accessLog(b, mw.AccessLog(slog.New(slog.DiscardHandler)).Level(slog.LevelDebug).Status())}},
 	} {
-		b.Run(tc.name, func(b *testing.B) { benchmarkChain(b, tc.chain...) })
+		b.Run(tc.name, func(b *testing.B) { benchmarkChain(b, h.Config{}, tc.chain...) })
 	}
 }
 
-func benchmarkChain(b *testing.B, ms ...h.Middleware) {
+func benchmarkChain(b *testing.B, cfg h.Config, ms ...h.Middleware) {
 	b.Helper()
-	r, _ := h.New(h.Config{})
+	r, _ := h.New(cfg)
 	r.Use(ms...)
 	r.Get("/items/{id}", h.Func(func(context.Context, h.Empty) (h.Empty, error) { return h.Empty{}, nil }))
 	handler := handlerOf(b, r)
@@ -72,30 +72,50 @@ func BenchmarkComposed(b *testing.B) {
 		b.Fatal(err)
 	}
 	log := accessLog(b, mw.AccessLog(slog.New(slog.NewJSONHandler(io.Discard, nil))).Status().Bytes().Duration().Abnormal())
-	b.Run("limit", func(b *testing.B) { benchmarkChain(b, limit) })
-	b.Run("logged", func(b *testing.B) { benchmarkChain(b, log) })
-	b.Run("stack", func(b *testing.B) { benchmarkChain(b, log, limit, h.Std(mw.Timeout(time.Second))) })
-	b.Run("gzip", func(b *testing.B) {
-		data := bytes.Repeat([]byte("hello world\n"), 1024)
-		r, _ := h.New(h.Config{})
-		r.Use(log, limit, mw.Gzip)
-		r.Get("/", h.Func(func(context.Context, h.Empty) ([]byte, error) { return data, nil }))
-		handler := handlerOf(b, r)
-		template := httptest.NewRequestWithContext(b.Context(), http.MethodGet, "/", http.NoBody)
-		template.Header.Set("Accept", "text/plain")
-		template.Header.Set("Accept-Encoding", "gzip")
-		req := new(http.Request)
-		w := discardWriter{header: http.Header{}}
-		b.ReportAllocs()
-		for b.Loop() {
-			*req = *template
-			clear(w.header)
-			handler.ServeHTTP(&w, req)
-			if w.header.Get("Content-Encoding") != "gzip" {
-				b.Fatal(w.header)
-			}
+	metrics := h.Config{OnRequest: func(s h.RequestStats) {
+		if s.Status != http.StatusNoContent {
+			b.Fatal(s)
 		}
-	})
+	}}
+	b.Run("metrics", func(b *testing.B) { benchmarkChain(b, metrics) })
+	b.Run("metrics-logged", func(b *testing.B) { benchmarkChain(b, metrics, log) })
+	b.Run("limit", func(b *testing.B) { benchmarkChain(b, h.Config{}, limit) })
+	b.Run("logged", func(b *testing.B) { benchmarkChain(b, h.Config{}, log) })
+	b.Run("stack", func(b *testing.B) { benchmarkChain(b, h.Config{}, log, limit, h.Std(mw.Timeout(time.Second))) })
+	for _, tc := range []struct {
+		name    string
+		metrics bool
+	}{{"gzip", false}, {"metrics-logged-gzip", true}} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := bytes.Repeat([]byte("hello world\n"), 1024)
+			var cfg h.Config
+			if tc.metrics {
+				cfg.OnRequest = func(s h.RequestStats) {
+					if s.Status != http.StatusOK {
+						b.Fatal(s)
+					}
+				}
+			}
+			r, _ := h.New(cfg)
+			r.Use(log, limit, mw.Gzip)
+			r.Get("/", h.Func(func(context.Context, h.Empty) ([]byte, error) { return data, nil }))
+			handler := handlerOf(b, r)
+			template := httptest.NewRequestWithContext(b.Context(), http.MethodGet, "/", http.NoBody)
+			template.Header.Set("Accept", "text/plain")
+			template.Header.Set("Accept-Encoding", "gzip")
+			req := new(http.Request)
+			w := discardWriter{header: http.Header{}}
+			b.ReportAllocs()
+			for b.Loop() {
+				*req = *template
+				clear(w.header)
+				handler.ServeHTTP(&w, req)
+				if w.header.Get("Content-Encoding") != "gzip" {
+					b.Fatal(w.header)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkHandleBody(b *testing.B) {

@@ -161,7 +161,7 @@ func (x *exchange) close() {
 		return
 	}
 	if err := x.cleanup(); err != nil {
-		x.tw.resolver.observe(x.st.req, fmt.Errorf("%w: %w", errMultipartCleanup, err), problem.Problem{})
+		x.tw.resolver.observe(x.st.req, fmt.Errorf("%w: removing multipart files: %w", errCleanup, err), problem.Problem{})
 	}
 }
 

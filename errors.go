@@ -41,7 +41,9 @@ var (
 	// ErrConsumed reports a second pass over a single-pass Seq.
 	ErrConsumed = errors.New("h: sequence already consumed")
 
-	errMultipartCleanup = errors.New("h: removing multipart files")
+	// errCleanup marks a request resource that could not be released, which
+	// never changes the response.
+	errCleanup = errors.New("h: cleanup failed")
 	// errConnectionLost marks a failure after the response started that is
 	// the connection's. The router records it in the error as the response
 	// fails, since every server cancels the request's context once the
@@ -54,7 +56,9 @@ var (
 // type the route does not read (415), an Accept field it cannot satisfy
 // (406), a refused cross-origin request (403, ErrCrossOrigin), or, with
 // Fallback, a path no route matches (404, ErrNoRoute) or a method it does
-// not serve (405, ErrMethodNotAllowed). Middleware refuses with a fixed status
+// not serve (405, ErrMethodNotAllowed), or, with Static, a missing file
+// (404, fs.ErrNotExist) or one the filesystem denies (403,
+// fs.ErrPermission). Middleware refuses with a fixed status
 // by returning one. The router returns it from the boundaries it owns, such as the body
 // reader, so an error the endpoint produces itself is never mistaken for
 // one. RequestErrors mappers describe it, keeping its status or choosing a

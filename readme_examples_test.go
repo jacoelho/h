@@ -320,10 +320,8 @@ func ExampleNewStream() {
 func ExampleRouter_Handle() {
 	r, _ := h.New(h.Config{})
 	// README begin handle
-	r.Handle("GET", "/static/{file...}", func(w http.ResponseWriter, req *http.Request) error {
-		http.ServeFileFS(w, req, os.DirFS("static"), req.PathValue("file"))
-		return nil
-	})
+	files := http.StripPrefix("/static", http.FileServerFS(os.DirFS("static")))
+	r.Handle("GET", "/static/{file...}", h.Raw(files.ServeHTTP))
 	// README end
 	_ = mustHandler(r)
 	// Output:
@@ -494,5 +492,14 @@ func ExampleRouter_Handler() {
 	}
 	// README end
 	_ = handler
+	// Output:
+}
+
+func ExampleRouter_Static() {
+	r, _ := h.New(h.Config{})
+	// README begin static
+	r.Static("/assets", os.DirFS("public"))
+	// README end
+	_ = mustHandler(r)
 	// Output:
 }

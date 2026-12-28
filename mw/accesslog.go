@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/jacoelho/h/internal/httpresponse"
 )
 
 // LogBuilder selects exactly which attributes to add to each request event.
@@ -50,7 +52,8 @@ func (b LogBuilder) Query(names ...string) LogBuilder {
 	return b
 }
 
-// Status includes the final status, zero if unknown on abort or hijack.
+// Status includes the final status, zero if unknown after an abort, hijack
+// or failed transport flush.
 func (b LogBuilder) Status() LogBuilder { b.status = true; return b }
 
 // Bytes includes the number of body bytes accepted by the wrapped writer.
@@ -109,10 +112,7 @@ func (b LogBuilder) responseAttrs(attrs []slog.Attr, rw *Recorder, start time.Ti
 		attrs = append(attrs, slog.Duration("duration", time.Since(start)))
 	}
 	if b.status {
-		status := rw.Status()
-		if status == 0 && !abnormal && !rw.Hijacked() {
-			status = http.StatusOK
-		}
+		status := httpresponse.CompletionStatus(rw, abnormal)
 		attrs = append(attrs, slog.Int("status", status))
 	}
 	if b.bytes {

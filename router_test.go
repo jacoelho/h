@@ -408,6 +408,10 @@ func TestHandleErrorAfterHijackIsNotWritten(t *testing.T) {
 	}
 }
 
+type unsupportedFlusher struct{ *httptest.ResponseRecorder }
+
+func (unsupportedFlusher) FlushError() error { return errors.ErrUnsupported }
+
 func TestHandleErrorAfterFlush(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -422,8 +426,14 @@ func TestHandleErrorAfterFlush(t *testing.T) {
 					f.Flush()
 				}
 			}, 0, h.ErrEncodeAfterCommit},
-		{"failed flush then error writes a problem",
+		{"failed flush then error aborts",
 			func(rec *httptest.ResponseRecorder) http.ResponseWriter { return failingFlusher{rec} },
+			func(w http.ResponseWriter) { _ = http.NewResponseController(w).Flush() }, 0, h.ErrEncodeAfterCommit},
+		{"unsupported flush then error writes a problem",
+			func(rec *httptest.ResponseRecorder) http.ResponseWriter { return noFlush{rec} },
+			func(w http.ResponseWriter) { _ = http.NewResponseController(w).Flush() }, http.StatusInternalServerError, nil},
+		{"flush refused with errors.ErrUnsupported writes a problem",
+			func(rec *httptest.ResponseRecorder) http.ResponseWriter { return unsupportedFlusher{rec} },
 			func(w http.ResponseWriter) { _ = http.NewResponseController(w).Flush() }, http.StatusInternalServerError, nil},
 	}
 	for _, c := range cases {

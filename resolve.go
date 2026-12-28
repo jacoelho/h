@@ -23,8 +23,8 @@ type Failure struct {
 	Err error
 	// Problem is what the client is sent. It is the zero Problem for an
 	// error found after the response started, such as an encoding failure
-	// that aborts the connection or failing to remove multipart temporary
-	// files, since nothing more is sent. When the router answers 499 because
+	// that aborts the connection, or failing to remove multipart temporary
+	// files or to close a static file, since nothing more is sent. When the router answers 499 because
 	// the request's context was canceled, only the status is written; a 499
 	// a mapper or an endpoint chose is written in full.
 	Problem problem.Problem
@@ -38,6 +38,7 @@ type Failure struct {
 //   - a problem that could not be written in the negotiated format
 //     (ErrProblemFormat);
 //   - multipart temporary files that could not be removed;
+//   - a static file that could not be closed;
 //   - a response that failed after it started (ErrEncodeAfterCommit),
 //     including one cut by the server's WriteTimeout, unless the failure
 //     is the connection's because the client went away: the reported error
@@ -53,7 +54,7 @@ type Failure struct {
 // discarded mapper answer or a mapper's panic is known.
 func (f Failure) Hidden() bool {
 	switch {
-	case errors.Is(f.Err, ErrPanic), errors.Is(f.Err, ErrInvalidProblem), errors.Is(f.Err, ErrProblemFormat), errors.Is(f.Err, errMultipartCleanup):
+	case errors.Is(f.Err, ErrPanic), errors.Is(f.Err, ErrInvalidProblem), errors.Is(f.Err, ErrProblemFormat), errors.Is(f.Err, errCleanup):
 		return true
 	case errors.Is(f.Err, ErrEncodeAfterCommit):
 		return !errors.Is(f.Err, errConnectionLost)

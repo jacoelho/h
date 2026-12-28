@@ -7,8 +7,8 @@ import (
 
 // State is one writer's view of the response, visible through Unwrap.
 type State struct {
-	// Started is set once a final status, a body byte, a flush or a hijack
-	// committed the response.
+	// Started is set when the response may have been committed, including
+	// when a transport flush fails after sending headers.
 	Started bool
 	// Aborted is set by Abort, for a recovery boundary to raise again when
 	// middleware swallowed the panic.

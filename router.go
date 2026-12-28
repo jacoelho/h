@@ -13,6 +13,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jacoelho/h/codec"
 	"github.com/jacoelho/h/internal/httpresponse"
@@ -95,6 +96,9 @@ type Config struct {
 	// where it would be reported, and reaches the http.Server, which logs it
 	// and closes the connection.
 	OnError func(Failure)
+	// OnRequest runs synchronously once as each request exits, including
+	// preflights and aborts. It must be concurrency-safe and must not panic.
+	OnRequest func(RequestStats)
 	// MaxBody bounds request bodies in bytes; 0 means 1 MiB.
 	MaxBody int64
 	// MaxMemory bounds multipart form data held in memory; 0 means 1 MiB.
@@ -221,6 +225,12 @@ func basePath(p string) (string, error) {
 	return p, nil
 }
 
+// validPrefix reports whether p is empty, or starts with /, does not end
+// with / and is clean.
+func validPrefix(p string) bool {
+	return p == "" || strings.HasPrefix(p, "/") && !strings.HasSuffix(p, "/") && path.Clean(p) == p
+}
+
 func (c *core) failf(format string, args ...any) {
 	c.errs = append(c.errs, fmt.Errorf("%w: "+format, append([]any{ErrSetup}, args...)...))
 }
@@ -234,7 +244,7 @@ func (r *Router) Group(prefix string, opts ...Option) *Router {
 	if !r.mutable(fmt.Sprintf("Group %q created", g.prefix)) {
 		return g
 	}
-	if prefix != "" && (!strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") || path.Clean(prefix) != prefix) {
+	if !validPrefix(prefix) {
 		r.core.failf("group prefix %q must be empty, or start with /, not end with /, and be clean", prefix)
 		return g
 	}
@@ -284,6 +294,25 @@ func (r *Router) mutable(change string) bool {
 // "/sous-chef/".
 func (r *Router) Mount() string { return r.core.base + "/" }
 
+// RequestStats describes a single request at the router boundary.
+type RequestStats struct {
+	// Route is the initial explicit match, before middleware rewrites.
+	// Implicit HEAD uses GET. Preflights answered by CORS, redirects,
+	// fallbacks and misses have the zero Route.
+	Route Route
+	// Status is the final status, or zero when unknown.
+	Status int
+	// Bytes counts body bytes accepted by the outer writer after compression,
+	// including those net/http discards when it answers HEAD.
+	Bytes int64
+	// Duration excludes OnRequest itself.
+	Duration time.Duration
+	// Abnormal reports that the handler did not return normally.
+	Abnormal bool
+	// Hijacked reports a successful connection takeover.
+	Hijacked bool
+}
+
 // Route describes one explicit registration.
 type Route struct {
 	Method string
@@ -304,7 +333,8 @@ func (r *Router) Routes() ([]Route, error) {
 
 // Handler builds the handler serving every registered route, or returns
 // every setup mistake, joined and each wrapping ErrSetup. The handler
-// answers CORS first, then runs the root middleware, then matches the
+// measures the request for OnRequest, answers CORS, then runs the root
+// middleware, then matches the
 // route, which checks cross-site request forgery before its group
 // middleware and endpoint; it is safe for concurrent use. Handler builds once: later calls return the same result, and
 // any change made after the first call to Handler or Routes (a route, group, middleware or
@@ -355,24 +385,55 @@ func registeredMethods(routes []Route) []string {
 	return append(out, slices.Sorted(maps.Keys(seen))...)
 }
 
-// wrap puts the router-wide handlers around mux: CORS, then the root
-// middleware.
+// wrap puts the router-wide handlers around mux: the OnRequest
+// measurement, then CORS, then the root middleware.
 func (c *core) wrap(mux *http.ServeMux) http.Handler {
 	inner, err := chain(c.use, mux, c.root)
 	if err != nil {
 		c.failf("Use: %v", err)
 		return mux
 	}
-	if len(c.use) == 0 {
-		return c.cors.wrap(inner, c)
+	observe := c.cfg.OnRequest
+	if observe == nil && len(c.use) == 0 && len(c.cors.origins) == 0 {
+		return inner
 	}
-	withPattern := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if h, p := mux.Handler(req); isRoute(h) {
-			req.Pattern = p
+	serve := func(w http.ResponseWriter, req *http.Request, stats *RequestStats) {
+		if c.cors.apply(w, req, c) {
+			return
+		}
+		if stats != nil {
+			stats.Route = match(mux, req)
+		} else if len(c.use) > 0 {
+			match(mux, req)
 		}
 		inner.ServeHTTP(w, req)
+	}
+	if observe == nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { serve(w, req, nil) })
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		start := time.Now()
+		rw := httpresponse.Record(w)
+		stats := RequestStats{Abnormal: true}
+		defer func() {
+			stats.Duration = time.Since(start)
+			stats.Status = httpresponse.CompletionStatus(rw, stats.Abnormal)
+			stats.Bytes = rw.Bytes()
+			stats.Hijacked = rw.Hijacked()
+			observe(stats)
+		}()
+		serve(rw, req, &stats)
+		stats.Abnormal = false
 	})
-	return c.cors.wrap(withPattern, c)
+}
+
+func match(mux *http.ServeMux, req *http.Request) Route {
+	h, p := mux.Handler(req)
+	if rt, ok := h.(route); ok {
+		req.Pattern = p
+		return rt.registration
+	}
+	return Route{}
 }
 
 func (c *core) install(s *served, p pending) {
@@ -382,18 +443,19 @@ func (c *core) install(s *served, p pending) {
 		return
 	}
 	var patterns []string
-	var full string
+	var registration Route
 	if p.fallback {
 		patterns = append(patterns, c.base+p.r.prefix+"/")
 		if exact := c.base + p.r.prefix; exact != "" {
 			patterns = append(patterns, exact)
 		}
 	} else {
-		full, err = p.r.full(p.path)
-		if err != nil {
+		var full string
+		if full, err = p.r.full(p.path); err != nil {
 			c.failf("%s %q: %v", p.method, p.path, err)
 			return
 		}
+		registration = Route{Method: p.method, Pattern: full}
 		patterns = append(patterns, p.method+" "+full)
 	}
 	h, err := p.build(res, patterns[0])
@@ -408,7 +470,7 @@ func (c *core) install(s *served, p pending) {
 	if !res.bypass {
 		h = c.protect(h, res.resolver)
 	}
-	h = route{Handler: h, fallback: p.fallback}
+	h = route{Handler: h, registration: registration}
 	for _, pattern := range patterns {
 		if err := handle(s.mux, pattern, h); err != nil {
 			c.failf("%v", err)
@@ -416,7 +478,7 @@ func (c *core) install(s *served, p pending) {
 		}
 	}
 	if !p.fallback {
-		s.routes = append(s.routes, Route{Method: p.method, Pattern: full})
+		s.routes = append(s.routes, registration)
 	}
 }
 
@@ -458,7 +520,7 @@ func (c *core) hasRoute(req *http.Request, method string) bool {
 	probe.Method = method
 	h, _ := c.served.mux.Handler(&probe)
 	rt, ok := h.(route)
-	return ok && !rt.fallback
+	return ok && rt.registration.Method != ""
 }
 
 // route marks the handlers the router registers, so a lookup can tell a
@@ -466,12 +528,7 @@ func (c *core) hasRoute(req *http.Request, method string) bool {
 // a pattern, and a route from a fallback.
 type route struct {
 	http.Handler
-	fallback bool
-}
-
-func isRoute(h http.Handler) bool {
-	_, ok := h.(route)
-	return ok
+	registration Route
 }
 
 var routeMethods = []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
@@ -617,6 +674,10 @@ func (r *Router) Handle(method, path string, fn func(http.ResponseWriter, *http.
 		r.core.failf("%s %q: nil handler", method, path)
 		return
 	}
+	r.handle(method, path, func(tw *trackingWriter, req *http.Request) error { return fn(tw, req) }, opts)
+}
+
+func (r *Router) handle(method, path string, fn func(*trackingWriter, *http.Request) error, opts []Option) {
 	r.register(method, path, opts, func(res resolved, _ string) (http.Handler, error) {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			tw, body := requestStorage[trackingWriter](req)
@@ -761,17 +822,16 @@ func (t *trackingWriter) Unwrap() http.ResponseWriter { return t.ResponseWriter 
 // use http.ResponseController to see it.
 func (t *trackingWriter) Flush() { _ = t.FlushError() } //nolint:errcheck // http.Flusher has no error result; FlushError reports it.
 
-// FlushError sends buffered data and reports why it could not. After a
-// successful flush the response has started.
+// FlushError treats transport failures as potentially committed.
 func (t *trackingWriter) FlushError() error {
-	if err := http.NewResponseController(t.ResponseWriter).Flush(); err != nil {
-		if !errors.Is(err, http.ErrNotSupported) && t.writeErr == nil {
+	err := http.NewResponseController(t.ResponseWriter).Flush()
+	if httpresponse.FlushStarted(err) {
+		t.Started = true
+		if err != nil && t.writeErr == nil {
 			t.writeErr = err
 		}
-		return err
 	}
-	t.Started = true
-	return nil
+	return err
 }
 
 // Hijack takes over the connection; the response is then the handler's, so
