@@ -1,6 +1,7 @@
 package h_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -22,9 +23,9 @@ import (
 	"github.com/jacoelho/h/problem"
 )
 
-// The code the README shows lives in regions here, marked README begin and
-// README end, and TestREADMEGoBlocksMatchTheirRegions keeps the README in
-// step with it.
+// The code README.md and docs/guide.md show lives in regions here, marked
+// README begin and README end, and TestREADMEGoBlocksMatchTheirRegions keeps
+// both documents in step with it.
 
 var svc = &OrderService{}
 
@@ -197,6 +198,24 @@ func ExampleOptional() {
 	// from the first order
 	// from the first order
 	// after 2026-11-23
+}
+
+func ExampleString() {
+	r, _ := h.New(h.Config{})
+	r.Get("/orders", h.Bind(func(p *h.Params, _ h.Empty) string {
+		// README begin text-default
+		order := cmp.Or(p.QueryOr("sort", "", h.String), "name") // "name" when absent or empty
+		// README end
+		return order
+	}, func(_ context.Context, order string) (string, error) { return "by " + order, nil }))
+	handler := mustHandler(r)
+	for _, target := range []string{"/orders", "/orders?sort=", "/orders?sort=date"} {
+		fmt.Println(fetch(handler, target, "Accept", "text/plain").Body.String())
+	}
+	// Output:
+	// by name
+	// by name
+	// by date
 }
 
 func Example_problemError() {
