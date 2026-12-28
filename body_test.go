@@ -15,11 +15,37 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/jacoelho/h"
 	"github.com/jacoelho/h/mw"
 )
+
+type failedUpload struct{ io.Reader }
+
+func (failedUpload) Close() error { return io.ErrClosedPipe }
+
+func TestRequestBodyReportsReadAndCloseFailures(t *testing.T) {
+	r := newRouter(t, h.Config{})
+	r.Handle("POST", "/", func(_ http.ResponseWriter, req *http.Request) error {
+		n, err := req.Body.Read(make([]byte, 1))
+		if n != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("read = %d, %v", n, err)
+		}
+		if closeErr := req.Body.Close(); !errors.Is(closeErr, io.ErrClosedPipe) {
+			t.Errorf("close = %v", closeErr)
+		}
+		return err
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", failedUpload{iotest.ErrReader(io.ErrUnexpectedEOF)})
+	w := httptest.NewRecorder()
+	handlerOf(t, r).ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d", w.Code)
+	}
+}
 
 func TestStalledBodyTimesOut(t *testing.T) {
 	r := newRouter(t, h.Config{})
@@ -297,34 +323,47 @@ func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
 }
 
 func TestBodyReadDeadlineFollowsTheContextWhileABodyIsRead(t *testing.T) {
-	ahead := time.Now().Add(time.Minute)
-	for _, c := range []struct {
-		name     string
-		body     string
-		deadline time.Time
-		want     []time.Time
-	}{
-		{"body and a deadline ahead", `{"name":"a"}`, ahead, []time.Time{ahead, {}}},
-		{"no body", "", ahead, nil},
-		{"a deadline already passed", `{"name":"a"}`, time.Now().Add(-time.Minute), nil},
-		{"no deadline", `{"name":"a"}`, time.Time{}, nil},
-	} {
-		t.Run(c.name, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		ahead := now.Add(time.Nanosecond)
+		for _, c := range []struct {
+			name     string
+			body     string
+			deadline time.Time
+			want     []time.Time
+		}{
+			{"body and a deadline ahead", `{"name":"a"}`, ahead, []time.Time{ahead, {}}},
+			{"no body", "", ahead, nil},
+			{"deadline now", `{"name":"a"}`, now, nil},
+			{"a deadline already passed", `{"name":"a"}`, now.Add(-time.Minute), nil},
+			{"no deadline", `{"name":"a"}`, time.Time{}, nil},
+		} {
 			r := newRouter(t, h.Config{})
 			r.Post("/items", echo(nil))
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/items", strings.NewReader(c.body))
 			req.Header.Set("Content-Type", "application/json")
 			if !c.deadline.IsZero() {
-				ctx, cancel := context.WithDeadline(req.Context(), c.deadline)
-				defer cancel()
-				req = req.WithContext(ctx)
+				req = req.WithContext(withReportedDeadline(req.Context(), c.deadline))
 			}
 			w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 			handlerOf(t, r).ServeHTTP(w, req)
 			if !slices.EqualFunc(w.set, c.want, time.Time.Equal) {
-				t.Fatalf("read deadlines set %v, want %v", w.set, c.want)
+				t.Errorf("%s: read deadlines set %v, want %v", c.name, w.set, c.want)
 			}
-		})
+		}
+	})
+}
+
+func TestEvenTheShortestServerReadTimeoutIsPreserved(t *testing.T) {
+	r := newRouter(t, h.Config{})
+	r.Post("/items", echo(nil))
+	ctx := context.WithValue(t.Context(), http.ServerContextKey, &http.Server{ReadTimeout: time.Nanosecond})
+	req := httptest.NewRequestWithContext(withReportedDeadline(ctx, time.Now().Add(time.Minute)), http.MethodPost, "/items", strings.NewReader(`{"name":"a"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	handlerOf(t, r).ServeHTTP(w, req)
+	if w.Code != http.StatusOK || len(w.set) != 0 {
+		t.Fatalf("status %d, read deadlines %v", w.Code, w.set)
 	}
 }
 

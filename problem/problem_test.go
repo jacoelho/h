@@ -152,6 +152,7 @@ func TestMapperErrReportsConstructionMistakes(t *testing.T) {
 		{"As with nil", problem.As[*limitError](nil), true},
 		{"Func with nil", problem.Func(nil), true},
 		{"Map holding an invalid part", problem.Map(problem.Is(errNotFound, problem.Problem{Status: 404}), problem.Is(errNotFound, problem.Problem{Status: 302})), true},
+		{"empty Map", problem.Map(), false},
 		{"zero Mapper", problem.Mapper{}, false},
 	}
 	for _, c := range cases {

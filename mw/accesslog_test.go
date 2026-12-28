@@ -2,8 +2,11 @@ package mw_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -77,5 +80,59 @@ func accessLog(tb testing.TB, b mw.LogBuilder) func(http.Handler) http.Handler {
 func TestAccessLogRejectsANilLogger(t *testing.T) {
 	if log, err := mw.AccessLog(nil).Status().Build(); err == nil || log != nil {
 		t.Fatalf("got middleware %v, error %v", log != nil, err)
+	}
+}
+
+type eventLog struct {
+	slog.Handler
+	records []slog.Record
+}
+
+func (l *eventLog) Handle(_ context.Context, r slog.Record) error {
+	l.records = append(l.records, r.Clone())
+	return nil
+}
+
+func TestAccessLogOnlyRequestedAttributes(t *testing.T) {
+	log := &eventLog{Handler: slog.NewTextHandler(io.Discard, nil)}
+	base := mw.AccessLog(slog.New(log))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
+	for _, b := range []mw.LogBuilder{base, base.Query("missing"), base.Duration()} {
+		accessLog(t, b)(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), req)
+	}
+	if len(log.records) != 3 || log.records[0].NumAttrs() != 0 || log.records[1].NumAttrs() != 0 || log.records[2].NumAttrs() != 1 {
+		t.Fatalf("request events %v", log.records)
+	}
+	log.records[2].Attrs(func(a slog.Attr) bool {
+		if a.Key != "duration" || a.Value.Kind() != slog.KindDuration || a.Value.Duration() < 0 {
+			t.Errorf("duration attribute %v", a)
+		}
+		return true
+	})
+}
+
+func TestAccessLogHijack(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	var buf bytes.Buffer
+	log := mw.AccessLog(slog.New(slog.NewTextHandler(&buf, nil))).Hijacked()
+	handler := accessLog(t, log)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, _, err := http.NewResponseController(w).Hijack(); err != nil {
+			t.Fatal(err)
+		}
+	}))
+	handler.ServeHTTP(hijackWriter{httptest.NewRecorder(), a}, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody))
+	if !strings.Contains(buf.String(), "hijacked=true") {
+		t.Fatalf("log %q", buf.String())
+	}
+}
+
+func TestRecorderFlushCommitsOK(t *testing.T) {
+	w := httptest.NewRecorder()
+	r := mw.Record(w)
+	r.Flush()
+	if !w.Flushed || r.Status() != http.StatusOK {
+		t.Fatalf("flushed=%v status=%d", w.Flushed, r.Status())
 	}
 }

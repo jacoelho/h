@@ -199,7 +199,7 @@ func TestInvalidMapperResultIsInternal(t *testing.T) {
 			r := newRouter(t, h.Config{OnError: log.OnError, Errors: problem.Func(func(error) (problem.Problem, bool) { return p, true })})
 			r.Get("/x", failing(errSecret))
 			w := send(t, r, call{method: "GET", target: "/x"})
-			w.Expect(t, http.StatusInternalServerError)
+			w.Expect(t, http.StatusInternalServerError).Problem(t)
 			if !errors.Is(log.Last(t).Err, h.ErrInvalidProblem) {
 				t.Fatalf("OnError got %v", log.Last(t).Err)
 			}
@@ -371,5 +371,42 @@ func TestA499AnErrorsMapperChoosesIsWrittenInFull(t *testing.T) {
 	w.Expect(t, 499)
 	if !strings.Contains(w.Body.String(), "Gone fishing") {
 		t.Fatalf("body %q", w.Body)
+	}
+}
+
+func TestRequestErrorDescribesStatusAndCause(t *testing.T) {
+	err := &h.RequestError{Status: http.StatusConflict, Err: errors.New("stale version")}
+	if msg := err.Error(); !strings.Contains(msg, "409") || !strings.Contains(msg, "stale version") {
+		t.Fatalf("request error %q", msg)
+	}
+}
+
+func TestInvalidCarriedProblemHasInternalErrorBody(t *testing.T) {
+	r := newRouter(t, h.Config{})
+	r.Get("/x", failing(problem.Error(problem.Problem{Status: 200})))
+	p := htest.New(t, r).Do("GET", "/x", nil).Expect(t, http.StatusInternalServerError).Problem(t)
+	if p.Status != http.StatusInternalServerError {
+		t.Fatalf("problem %+v", p)
+	}
+}
+
+func TestExpiredDeadlineHasServiceUnavailableBody(t *testing.T) {
+	r := newRouter(t, h.Config{})
+	r.Get("/x", failing(context.DeadlineExceeded))
+	ctx, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/x", http.NoBody)
+	p := htest.New(t, r).Send(req).Expect(t, http.StatusServiceUnavailable).Problem(t)
+	if p.Status != http.StatusServiceUnavailable {
+		t.Fatalf("problem %+v", p)
+	}
+}
+
+func TestEndpointProblemKeepsItsAllowHeader(t *testing.T) {
+	r := newRouter(t, h.Config{})
+	r.Patch("/x", failing(problem.Error(problem.Problem{Status: 405, Header: http.Header{"Allow": {"GET, PUT"}}})))
+	w := htest.New(t, r).Do("PATCH", "/x", nil).Expect(t, http.StatusMethodNotAllowed)
+	if got := w.Header().Get("Allow"); got != "GET, PUT" {
+		t.Fatalf("Allow %q", got)
 	}
 }

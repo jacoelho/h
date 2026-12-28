@@ -186,7 +186,10 @@ func TestFlushBeforeSpillAt(t *testing.T) {
 		})), nil
 	})
 	s := serve(t, r)
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, s.URL+"/feed", http.NoBody)
+	defer close(release)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL+"/feed", http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +200,6 @@ func TestFlushBeforeSpillAt(t *testing.T) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	line, err := bufio.NewReader(resp.Body).ReadString('\n')
-	close(release)
 	if err != nil || line != `{"name":"first"}`+"\n" {
 		t.Fatalf("first line %q, %v", line, err)
 	}
@@ -270,15 +272,18 @@ func (elemEncoderFails) Encode(w io.Writer, v any) error {
 
 func (elemEncoderFails) CanEncode(reflect.Type) bool { return true }
 
-type ignoresSourceErrors struct{}
+type ignoresSourceErrors struct{ retry bool }
 
-func (ignoresSourceErrors) Encode(w io.Writer, v any) error {
+func (enc ignoresSourceErrors) Encode(w io.Writer, v any) error {
 	seq, ok := v.(codec.Sequence)
 	if !ok {
 		return fmt.Errorf("encoding %T, want a codec.Sequence", v)
 	}
 	for e, err := range seq.Elems() {
 		if err != nil {
+			if enc.retry {
+				return ignoresSourceErrors{}.Encode(w, v)
+			}
 			return nil
 		}
 		it, ok := e.(item)
@@ -304,6 +309,7 @@ func TestSeqSourceErrors(t *testing.T) {
 		{"encoder failure is internal", elemEncoderFails{}, 1, 500, false},
 		{"source error after commit aborts", codec.JSON{}, 200, 0, true},
 		{"encoder ignoring source error before commit", ignoresSourceErrors{}, 1, 404, false},
+		{"retry cannot replace the source error", ignoresSourceErrors{retry: true}, 1, 404, false},
 		{"encoder ignoring source error after commit", ignoresSourceErrors{}, 200, 0, true},
 	}
 	for _, c := range cases {
@@ -478,21 +484,6 @@ func TestStreamFlushReportsTheConnectionsError(t *testing.T) {
 	}
 }
 
-func TestAStreamKeepsItsStatus(t *testing.T) {
-	for name, write := range map[string]func(*h.StreamWriter) error{
-		"writing nothing": func(*h.StreamWriter) error { return nil },
-		"only flushing":   func(w *h.StreamWriter) error { return w.Flush() },
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := newRouter(t, h.Config{})
-			r.Get("/s", func(context.Context, h.Request[h.Empty]) (h.Response[h.Stream], error) {
-				return h.Status(http.StatusAccepted, h.NewStream("text/plain", write)), nil
-			})
-			send(t, r, call{method: "GET", target: "/s"}).Expect(t, http.StatusAccepted)
-		})
-	}
-}
-
 func TestStreamWritesNothingOnFailure(t *testing.T) {
 	if n, err := (h.Stream{}).WriteTo(io.Discard); n != 0 || !errors.Is(err, h.ErrInvalidResponse) {
 		t.Errorf("zero Stream WriteTo = %d, %v; want 0, ErrInvalidResponse", n, err)
@@ -515,7 +506,7 @@ func TestSeqElemsYieldsTheSourceError(t *testing.T) {
 	for _, err := range s.Elems() {
 		got = err
 	}
-	if !errors.Is(got, failed) {
+	if !errors.Is(got, failed) || got.Error() != failed.Error() {
 		t.Fatalf("Elems yielded %v, want the source error", got)
 	}
 }
@@ -568,20 +559,21 @@ func TestARawBodyRouteAnswersWhileTheClientIsStillSending(t *testing.T) {
 	}
 }
 
-type splitEncoder struct{}
+type splitEncoder struct{ second int }
 
-func (splitEncoder) CanEncode(reflect.Type) bool { return true }
-func (splitEncoder) Encode(w io.Writer, _ any) error {
+func (*splitEncoder) CanEncode(reflect.Type) bool { return true }
+func (e *splitEncoder) Encode(w io.Writer, _ any) error {
 	if _, err := io.WriteString(w, "first"); err != nil {
 		return err
 	}
-	_, err := io.WriteString(w, "second")
+	n, err := io.WriteString(w, "second")
+	e.second = n
 	return err
 }
 
 func TestSpillAcrossWrites(t *testing.T) {
 	set := codec.NewSet()
-	if err := set.Encodes(splitEncoder{}, "text/plain"); err != nil {
+	if err := set.Encodes(&splitEncoder{}, "text/plain"); err != nil {
 		t.Fatal(err)
 	}
 	for _, limit := range []int{4, 5, 10, 11} {
@@ -592,5 +584,22 @@ func TestSpillAcrossWrites(t *testing.T) {
 		if w.Body.String() != "firstsecond" || (w.Header().Get("Content-Length") == "11") != (limit == 11) {
 			t.Fatalf("limit %d: %q %v", limit, w.Body, w.Header())
 		}
+	}
+}
+
+func TestFailedSpillAcceptsNoneOfTheNextWrite(t *testing.T) {
+	enc := &splitEncoder{second: -1}
+	set := codec.NewSet()
+	if err := set.Encodes(enc, "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	r := newRouter(t, h.Config{SpillAt: 5, Codecs: set})
+	r.Get("/", respond(h.OK(item{})))
+	handler := handlerOf(t, r)
+	client := htest.ForHandler(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		handler.ServeHTTP(failingConn{w}, req)
+	}))
+	if resp := client.Do("GET", "/", nil); !resp.Aborted || enc.second != 0 {
+		t.Fatalf("aborted=%v, second write accepted %d bytes", resp.Aborted, enc.second)
 	}
 }

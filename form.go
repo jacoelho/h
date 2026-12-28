@@ -98,9 +98,9 @@ func (p *FormParams) FileOpt(name string) (*multipart.FileHeader, bool) {
 // Files returns every file of the multipart field name.
 func (p *FormParams) Files(name string) []*multipart.FileHeader { return p.form.files[name] }
 
-// parseForm reads the form body. cleanup is non-nil when temporary files may
-// exist and must be called when the request ends.
-func parseForm(st *requestState, body io.Reader, maxMemory int64) (f Form, cleanup func() error, err error) {
+func (x *exchange) parseForm(maxMemory int64) (Form, error) {
+	st := &x.st
+	body := st.req.Body
 	contentType := st.req.Header.Get("Content-Type")
 	// The type is read as the route's Consumes check and the codecs read it,
 	// ignoring parameters; only multipart needs one, its boundary.
@@ -109,30 +109,31 @@ func parseForm(st *requestState, body io.Reader, maxMemory int64) (f Form, clean
 	case "application/x-www-form-urlencoded":
 		b, err := io.ReadAll(body)
 		if err != nil {
-			return Form{}, nil, requestFault(err, http.StatusBadRequest)
+			return Form{}, requestFault(err, http.StatusBadRequest)
 		}
 		vs, err := url.ParseQuery(string(b))
 		if err != nil {
-			return Form{}, nil, &RequestError{Status: http.StatusBadRequest, Err: err}
+			return Form{}, &RequestError{Status: http.StatusBadRequest, Err: err}
 		}
-		return Form{st: st, values: vs}, nil, nil
+		return Form{st: st, values: vs}, nil
 	case "multipart/form-data":
 		_, params, err := mime.ParseMediaType(contentType)
 		if err != nil {
-			return Form{}, nil, &RequestError{Status: http.StatusBadRequest, Err: fmt.Errorf("multipart Content-Type: %w", err)}
+			return Form{}, &RequestError{Status: http.StatusBadRequest, Err: fmt.Errorf("multipart Content-Type: %w", err)}
 		}
 		boundary := params["boundary"]
 		if boundary == "" {
-			return Form{}, nil, &RequestError{Status: http.StatusBadRequest, Err: errors.New("multipart body without a boundary")}
+			return Form{}, &RequestError{Status: http.StatusBadRequest, Err: errors.New("multipart body without a boundary")}
 		}
 		mf, err := multipart.NewReader(body, boundary).ReadForm(maxMemory)
 		if err != nil {
 			if errors.Is(err, multipart.ErrMessageTooLarge) {
-				return Form{}, nil, requestFault(err, http.StatusRequestEntityTooLarge)
+				return Form{}, requestFault(err, http.StatusRequestEntityTooLarge)
 			}
-			return Form{}, nil, requestFault(err, http.StatusBadRequest)
+			return Form{}, requestFault(err, http.StatusBadRequest)
 		}
-		return Form{st: st, values: mf.Value, files: mf.File}, mf.RemoveAll, nil
+		x.cleanup = mf.RemoveAll
+		return Form{st: st, values: mf.Value, files: mf.File}, nil
 	}
-	return Form{}, nil, &RequestError{Status: http.StatusUnsupportedMediaType, Err: ErrUnsupportedMediaType}
+	return Form{}, &RequestError{Status: http.StatusUnsupportedMediaType, Err: ErrUnsupportedMediaType}
 }

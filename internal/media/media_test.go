@@ -31,6 +31,7 @@ func TestNegotiate(t *testing.T) {
 		jsonAlias bool
 		want      string
 	}{
+		{"no offers", []string{"*/*"}, nil, false, ""},
 		{"no Accept takes the first offer", nil, []string{"application/json", "text/plain"}, false, "application/json"},
 		{"empty Accept takes the first offer", []string{""}, []string{"application/json", "text/plain"}, false, "application/json"},
 		{"higher q wins over order", []string{"application/xml;q=0.9, application/json"}, []string{"application/xml", "application/json"}, false, "application/json"},

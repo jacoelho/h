@@ -108,6 +108,21 @@ func TestFormRefusals(t *testing.T) {
 		{"in":"form","name":"name","reason":"required"},{"in":"form","name":"age","reason":"invalid"}]}`)
 }
 
+func TestFilesReturnsEveryUploadForTheField(t *testing.T) {
+	req := h.NewFormRequest(nil, nil, map[string][]*multipart.FileHeader{
+		"doc":    {{Filename: "a"}, {Filename: "b"}},
+		"avatar": {{Filename: "c"}},
+	})
+	err := req.Body().Parse(func(p *h.FormParams) {
+		if files := p.Files("doc"); len(files) != 2 || files[0].Filename != "a" || files[1].Filename != "b" {
+			t.Errorf("Files(doc) = %v, want a and b", files)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMissingFileIsUsableHeader(t *testing.T) {
 	r := newRouter(t, h.Config{})
 	r.Post("/upload", func(_ context.Context, req h.Request[h.Form]) (h.Response[h.Empty], error) {
