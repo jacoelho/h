@@ -56,6 +56,9 @@ func TestJSONDecodeKeepsReaderErrors(t *testing.T) {
 	if !errors.Is(err, readErr) {
 		t.Fatalf("Decode = %v, want it to wrap the reader's error", err)
 	}
+	if !strings.Contains(err.Error(), readErr.Error()) {
+		t.Fatalf("Decode error %q omits the reader's error", err)
+	}
 }
 
 type failingReader struct{ err error }
@@ -141,21 +144,22 @@ type target struct {
 
 func (t *target) Bind(next func(any) (bool, error)) { t.next = next }
 
-func readAll(t *testing.T, dec codec.Decoder, body string) ([]order, error) {
+func readSequence(t *testing.T, dec codec.Decoder, r io.Reader, want int) error {
 	t.Helper()
 	var tg target
-	if err := dec.Decode(strings.NewReader(body), &tg); err != nil {
-		return nil, err
+	if err := dec.Decode(r, &tg); err != nil {
+		t.Fatal(err)
 	}
-	var out []order
-	for {
-		var o order
-		more, err := tg.next(&o)
-		if err != nil || !more {
-			return out, err
+	for i := range want {
+		if more, err := tg.next(new(order)); !more || err != nil {
+			t.Fatalf("element %d: more=%v, err=%v", i, more, err)
 		}
-		out = append(out, o)
 	}
+	more, err := tg.next(new(order))
+	if more {
+		t.Fatalf("unexpected element after %d values (err %v)", want, err)
+	}
+	return err
 }
 
 func TestSequencesDecode(t *testing.T) {
@@ -167,6 +171,8 @@ func TestSequencesDecode(t *testing.T) {
 		wantErr bool
 	}{
 		{"JSON array", codec.JSON{}, `[{"id":"a"},{"id":"b"}]`, 2, false},
+		{"empty JSON body", codec.JSON{}, "", 0, true},
+		{"second JSON value", codec.JSON{}, `[] {}`, 0, true},
 		{"empty JSON array", codec.JSON{}, `[]`, 0, false},
 		{"malformed third element", codec.JSON{}, `[{"id":"a"},{"id":"b"},{"id":3}]`, 2, true},
 		{"not an array", codec.JSON{}, `{"id":"a"}`, 0, true},
@@ -176,10 +182,7 @@ func TestSequencesDecode(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := readAll(t, c.dec, c.body)
-			if len(got) != c.want {
-				t.Fatalf("read %d elements, want %d (err %v)", len(got), c.want, err)
-			}
+			err := readSequence(t, c.dec, strings.NewReader(c.body), c.want)
 			if c.wantErr {
 				if _, ok := errors.AsType[*codec.DecodeError](err); !ok {
 					t.Fatalf("err = %v, want *DecodeError", err)
@@ -199,6 +202,19 @@ func TestSetForBlamesTheRangesWhenNarrowingRemovesEveryCodec(t *testing.T) {
 	}
 	if _, err := s.For(nil, structT, nil, []string{"application/xml"}); err == nil || !strings.Contains(err.Error(), "application/xml") {
 		t.Errorf("Produces(application/xml): %v, want an error naming the range", err)
+	}
+}
+
+func TestSetForDoesNotBlameRangesForUnsupportedTypes(t *testing.T) {
+	s := codec.Default(codec.JSON{})
+	unsupported := reflect.TypeFor[func()]()
+	for _, ranges := range [][]string{nil, {"application/json"}} {
+		if _, err := s.For(unsupported, nil, ranges, nil); err == nil || strings.Contains(err.Error(), "consumed range") {
+			t.Errorf("unsupported input with Consumes(%v): %v", ranges, err)
+		}
+		if _, err := s.For(nil, unsupported, nil, ranges); err == nil || strings.Contains(err.Error(), "produced range") {
+			t.Errorf("unsupported output with Produces(%v): %v", ranges, err)
+		}
 	}
 }
 
@@ -235,9 +251,6 @@ func TestSetForNarrowsByTypeAndRanges(t *testing.T) {
 		t.Fatalf("Produces(text/*) chose %q, %v", ct, err)
 	}
 
-	if _, err := s.For(nil, reflect.TypeFor[func()](), nil, nil); err == nil {
-		t.Fatal("no encoder for a func type, want an error")
-	}
 	if _, err := s.For(structT, nil, []string{"application/xml"}, nil); err == nil {
 		t.Fatal("Consumes(application/xml) for a struct read only as JSON, want an error")
 	}
@@ -300,7 +313,7 @@ func TestTextChecksEachDirection(t *testing.T) {
 }
 
 func TestJSONOptionsApplyToSequenceElements(t *testing.T) {
-	_, err := readAll(t, codec.JSON{RejectUnknownFields: true}, `[{"id":"a","extra":1}]`)
+	err := readSequence(t, codec.JSON{RejectUnknownFields: true}, strings.NewReader(`[{"id":"a","extra":1}]`), 0)
 	if _, ok := errors.AsType[*codec.DecodeError](err); !ok {
 		t.Fatalf("unknown member in an element: %v, want *DecodeError", err)
 	}
@@ -318,15 +331,8 @@ func TestJSONOptionsApplyToSequenceElements(t *testing.T) {
 
 func TestJSONSequenceKeepsReadErrorAfterClosingBracket(t *testing.T) {
 	readErr := errors.New("connection reset")
-	var tg target
-	if err := (codec.JSON{}).Decode(io.MultiReader(strings.NewReader(`[{"id":"a"}]`), &failingReader{readErr}), &tg); err != nil {
-		t.Fatal(err)
-	}
-	var err error
-	for more := true; more && err == nil; {
-		var o order
-		more, err = tg.next(&o)
-	}
+	r := io.MultiReader(strings.NewReader(`[{"id":"a"}]`), &failingReader{readErr})
+	err := readSequence(t, codec.JSON{}, r, 1)
 	if !errors.Is(err, readErr) {
 		t.Fatalf("err = %v, want the reader's error", err)
 	}
@@ -403,8 +409,9 @@ func TestRouteConsumesOnlyConcreteTypes(t *testing.T) {
 
 func TestNDJSONReportsMalformedInputBetweenValues(t *testing.T) {
 	for _, after := range []string{"]", "x", "}"} {
-		if _, err := readAll(t, codec.NDJSON{}, `{"id":"a"}`+"\n"+after); !errors.As(err, new(*codec.DecodeError)) {
-			t.Errorf("readAll after %q = %v, want a DecodeError", after, err)
+		err := readSequence(t, codec.NDJSON{}, strings.NewReader(`{"id":"a"}`+"\n"+after), 1)
+		if _, ok := errors.AsType[*codec.DecodeError](err); !ok {
+			t.Errorf("reading after %q = %v, want a DecodeError", after, err)
 		}
 	}
 }

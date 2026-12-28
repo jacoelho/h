@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/jacoelho/h"
@@ -62,6 +63,46 @@ func TestQueryValues(t *testing.T) {
 	want := got{Limit: "", First: "a", All: []string{"a", "b"}, Opt: false, Present: "a", Found: true, Default: 3, Header: 7}
 	if !reflect.DeepEqual(g, want) {
 		t.Fatalf("got %+v, want %+v", g, want)
+	}
+}
+
+func TestOptionalHeaders(t *testing.T) {
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
+	req.Header["X-N"] = []string{"7", "8"}
+	err := h.NewRequest(req, h.Empty{}).Parse(func(p *h.Params) {
+		if n, ok := p.HeaderOpt("X-N", h.Int64); !ok || n != 7 {
+			t.Errorf("HeaderOpt = %d, %v, want 7, true", n, ok)
+		}
+		if n, ok := p.HeaderOpt("X-Missing", h.Int64); ok || n != 0 {
+			t.Errorf("missing HeaderOpt = %d, %v, want 0, false", n, ok)
+		}
+		if n := p.HeaderOr("X-N", 3, h.Int64); n != 7 {
+			t.Errorf("HeaderOr = %d, want 7", n)
+		}
+		if n := p.HeaderOr("X-Missing", 3, h.Int64); n != 3 {
+			t.Errorf("missing HeaderOr = %d, want 3", n)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMissingPathAndMalformedQueryReportedOnceEach(t *testing.T) {
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/?bad=%zz&tag=a", http.NoBody)
+	err := h.NewRequest(req, h.Empty{}).Parse(func(p *h.Params) {
+		p.Path("id", h.String)
+		p.QueryOpt("bad", h.String)
+		if tag := p.Query("tag", h.String); tag != "a" {
+			t.Errorf("tag = %q, want a", tag)
+		}
+	})
+	pe, ok := errors.AsType[*h.ParamsError](err)
+	if !ok || len(pe.Params) != 2 || !errors.Is(pe.Params[0].Err, h.ErrMissing) || pe.Params[1].In != "query" {
+		t.Fatalf("want missing path and one query error, got %v", err)
+	}
+	if msg := pe.Error(); !strings.Contains(msg, "path id") || !strings.Contains(msg, "%zz") {
+		t.Fatalf("missing parameter details in %q", msg)
 	}
 }
 

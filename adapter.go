@@ -151,10 +151,25 @@ type exchange struct {
 	status      int
 }
 
+func (x *exchange) begin(w http.ResponseWriter, req *http.Request, base string, rs *resolver) {
+	x.tw.begin(w, rs)
+	x.st = requestState{req: req, base: base}
+}
+
+func (x *exchange) close() {
+	if x.cleanup == nil {
+		return
+	}
+	if err := x.cleanup(); err != nil {
+		x.tw.resolver.observe(x.st.req, fmt.Errorf("%w: %w", errMultipartCleanup, err), problem.Problem{})
+	}
+}
+
 // runStream runs the stream's write function with a writer that closes
 // when the function returns or panics, so a writer it handed to a goroutine
 // cannot reach a finished response.
 func (x *exchange) runStream(s Stream) error {
+	x.contentType = s.contentType
 	x.stream = StreamWriter{w: &x.tw, x: x}
 	defer func() { x.stream = StreamWriter{} }()
 	return s.write(&x.stream)
@@ -176,22 +191,13 @@ type call[In any] struct {
 }
 
 func (a *adapter[In, Out]) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	rs := a.res.resolver
 	c, body := requestStorage[call[In]](req)
 	x := &c.exchange
-	x.tw.begin(w, rs)
-	x.st = requestState{req: req, base: a.base}
+	x.begin(w, req, a.base, a.res.resolver)
 	if body != nil {
 		body.bind(&x.tw, req, a.res.maxBody)
 	}
-	defer func() {
-		if x.cleanup == nil {
-			return
-		}
-		if err := x.cleanup(); err != nil {
-			rs.observe(req, fmt.Errorf("%w: %w", errMultipartCleanup, err), problem.Problem{})
-		}
-	}()
+	defer x.close()
 	x.tw.run(req, func() error { return a.serve(c, req) })
 }
 
@@ -258,8 +264,7 @@ func (a *adapter[In, Out]) readInput(c *call[In], req *http.Request) error {
 		if !a.route.Consumes(match) {
 			return &RequestError{Status: http.StatusUnsupportedMediaType, Err: ErrUnsupportedMediaType}
 		}
-		f, cleanup, err := parseForm(&x.st, req.Body, a.res.maxMemory)
-		x.cleanup = cleanup
+		f, err := x.parseForm(a.res.maxMemory)
 		if err != nil {
 			return err
 		}
@@ -290,13 +295,14 @@ func (a *adapter[In, Out]) writeUnencoded(x *exchange, resp Response[Out]) error
 		x.start()
 		return nil
 	}
-	s := a.toStream(resp.Body())
+	return x.writeStream(a.toStream(resp.Body()))
+}
+
+func (x *exchange) writeStream(s Stream) error {
 	if s.write == nil {
 		return fmt.Errorf("%w: zero Stream", ErrInvalidResponse)
 	}
-	x.contentType = s.contentType
-	err := x.runStream(s)
-	if err != nil {
+	if err := x.runStream(s); err != nil {
 		return err
 	}
 	if !x.tw.Started {
@@ -314,10 +320,13 @@ func (a *adapter[In, Out]) writeEncoded(x *exchange, resp Response[Out], enc cod
 		x.start()
 		return nil
 	}
+	return x.encode(resp.Body(), enc, contentType, a.res.spillAt)
+}
+
+func (x *exchange) encode(body any, enc codec.Encoder, contentType string, limit int) error {
 	x.contentType = contentType
-	x.spill = spillWriter{x: x, limit: a.res.spillAt}
+	x.spill = spillWriter{x: x, limit: limit}
 	defer x.spill.release()
-	body := any(resp.Body())
 	err := enc.Encode(&x.spill, body)
 	if so, ok := body.(seqOutput); ok {
 		if serr := so.sourceErr(); serr != nil {

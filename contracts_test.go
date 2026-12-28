@@ -243,6 +243,34 @@ func TestProblemKeepsFieldsSetOutsideTheRoute(t *testing.T) {
 	}
 }
 
+func TestAStreamKeepsItsStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		write   func(*h.StreamWriter) error
+		flushed bool
+	}{
+		{"writing nothing", func(*h.StreamWriter) error { return nil }, false},
+		{"only flushing", (*h.StreamWriter).Flush, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRouter(t, h.Config{})
+			r.Get("/s", respond(h.Status(http.StatusAccepted, h.NewStream("text/plain", tc.write))))
+			w := send(t, r, call{method: "GET", target: "/s"}).Expect(t, http.StatusAccepted)
+			if w.Flushed != tc.flushed {
+				t.Fatalf("flushed=%v", w.Flushed)
+			}
+		})
+	}
+}
+
+func TestBoundSequenceStopsAtEndOfInput(t *testing.T) {
+	var seq h.Seq[int]
+	seq.Bind(func(any) (bool, error) { return false, nil })
+	for v, err := range seq.All() {
+		t.Fatalf("empty input yielded %d, %v", v, err)
+	}
+}
+
 func TestSeqPipelineReadsWholeBodyWhileWriting(t *testing.T) {
 	r := newRouter(t, h.Config{Codecs: ndjsonCodecs(t), SpillAt: 1})
 	r.Post("/double", func(_ context.Context, req h.Request[h.Seq[int]]) (h.Response[h.Seq[int]], error) {
@@ -687,20 +715,22 @@ func TestProblemCarriedInsideARefusalIsSentWhen4xx(t *testing.T) {
 	}
 }
 
-func TestARefusalMayBeAnsweredWith499(t *testing.T) {
-	var log htest.Errors
-	r := newRouter(t, h.Config{OnError: log.OnError, RequestErrors: problem.Is(h.ErrNoRoute,
-		problem.Problem{Status: 499, Title: "Gone fishing", Header: http.Header{"Retry-After": {"5"}}})})
-	r.Fallback()
-	w := htest.New(t, r).Do("GET", "/nope", nil).Expect(t, 499)
-	if errors.Is(log.Last(t).Err, h.ErrInvalidProblem) {
-		t.Fatalf("OnError got %v", log.Last(t).Err)
-	}
-	if got := w.Header().Get("Retry-After"); got != "5" {
-		t.Fatalf("Retry-After %q", got)
-	}
-	if !strings.Contains(w.Body.String(), "Gone fishing") {
-		t.Fatalf("body %q", w.Body)
+func TestRefusalMayUseEitherEndOfThe4xxRange(t *testing.T) {
+	for _, status := range []int{400, 499} {
+		var log htest.Errors
+		r := newRouter(t, h.Config{OnError: log.OnError, RequestErrors: problem.Is(h.ErrNoRoute,
+			problem.Problem{Status: status, Title: "Gone fishing", Header: http.Header{"Retry-After": {"5"}}})})
+		r.Fallback()
+		w := htest.New(t, r).Do("GET", "/nope", nil).Expect(t, status)
+		if errors.Is(log.Last(t).Err, h.ErrInvalidProblem) {
+			t.Fatalf("OnError got %v", log.Last(t).Err)
+		}
+		if got := w.Header().Get("Retry-After"); got != "5" {
+			t.Fatalf("Retry-After %q", got)
+		}
+		if !strings.Contains(w.Body.String(), "Gone fishing") {
+			t.Fatalf("body %q", w.Body)
+		}
 	}
 }
 

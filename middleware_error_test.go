@@ -185,10 +185,10 @@ func TestLimitOnNestedScopesTakesOneSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := newRouter(t, h.Config{})
-	r.Group("/g", h.Use(limit)).Get("/x", respond(h.OK(item{})), h.Use(limit))
+	r.Group("/g", h.Use(limit)).Get("/x", respond(h.NoContent[h.Empty]()), h.Use(limit))
 	client := htest.New(t, r)
 	for range 2 {
-		client.Do("GET", "/g/x", nil).Expect(t, http.StatusOK)
+		client.Do("GET", "/g/x", nil).Expect(t, http.StatusNoContent)
 	}
 }
 
@@ -201,8 +201,8 @@ func TestLimitTakesOneSlotThroughATimeoutHandler(t *testing.T) {
 	r.Use(limit, h.Std(func(next http.Handler) http.Handler {
 		return http.TimeoutHandler(next, time.Minute, "")
 	}))
-	r.Get("/x", respond(h.OK(item{})), h.Use(limit))
-	htest.New(t, r).Do("GET", "/x", nil).Expect(t, http.StatusOK)
+	r.Get("/x", respond(h.NoContent[h.Empty]()), h.Use(limit))
+	htest.New(t, r).Do("GET", "/x", nil).Expect(t, http.StatusNoContent)
 }
 
 func TestLimitCountsARequestWhoseContextOutlivedItsSlot(t *testing.T) {

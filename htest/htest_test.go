@@ -3,7 +3,9 @@ package htest_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/jacoelho/h"
@@ -38,6 +40,22 @@ func TestDoJoinsBasePathAndSendsJSON(t *testing.T) {
 	}
 }
 
+func TestDoSendsRawBodiesUnchanged(t *testing.T) {
+	c := htest.ForHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			t.Errorf("unexpected Content-Type %q", ct)
+		}
+		if _, err := io.Copy(w, r.Body); err != nil {
+			t.Fatal(err)
+		}
+	}))
+	for _, body := range []any{"raw", []byte("raw"), strings.NewReader("raw")} {
+		if got := c.Do("POST", "/", body).Body.String(); got != "raw" {
+			t.Errorf("%T sent as %q, want raw", body, got)
+		}
+	}
+}
+
 // recordingTB stands in for a test whose failures are under test.
 type recordingTB struct {
 	testing.TB
@@ -63,6 +81,23 @@ func failure(f func(tb testing.TB)) (msg string) {
 	}()
 	f(tb)
 	return ""
+}
+
+func TestDoRejectsInvalidRequests(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		body any
+	}{
+		{"relative", nil},
+		{"/", make(chan int)},
+	} {
+		if msg := failure(func(tb testing.TB) {
+			tb.Helper()
+			htest.ForHandler(tb, http.NotFoundHandler()).Do("POST", tc.path, tc.body)
+		}); msg == "" {
+			t.Errorf("Do accepted path %q with body %T", tc.path, tc.body)
+		}
+	}
 }
 
 func TestResponseChecksFail(t *testing.T) {

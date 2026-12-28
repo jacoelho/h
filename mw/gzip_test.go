@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -57,6 +58,9 @@ func TestGzipNegotiation(t *testing.T) {
 		{[]string{""}, false},
 		{[]string{"br"}, false},
 		{[]string{"gzip"}, true},
+		{[]string{"x-gzip"}, true},
+		{[]string{"gzip;q=0.001"}, true},
+		{[]string{"gzip;q=0.2, identity;q=0, *"}, true},
 		{[]string{"br", "GZip; Q=0.5"}, true},
 		{[]string{"identity;q=1, gzip;q=0.2"}, false},
 		{[]string{"identity;q=0.1, gzip;q=0.2"}, true},
@@ -115,6 +119,9 @@ func TestGzipPassThrough(t *testing.T) {
 		{field: "Content-Range", value: "bytes 0-3/10"},
 		{field: "Cache-Control", value: "private, No-Transform"},
 		{field: "Content-Type", value: "image/png"},
+		{field: "Content-Type", value: "text/*"},
+		{field: "Upgrade", value: "websocket"},
+		{status: http.StatusOK, field: "Content-Length", value: "0"},
 	} {
 		req := gzipRequest(t)
 		if tc.method != "" {
@@ -141,6 +148,67 @@ func TestGzipPassThrough(t *testing.T) {
 		if w.Header().Get("Content-Encoding") == "gzip" || tc.status != 0 && (w.Code != tc.status || w.Body.Len() != 0) || tc.status == 0 && w.Body.String() != "data" {
 			t.Errorf("%+v got %d %v, %q", tc, w.Code, w.Header(), w.Body)
 		}
+	}
+}
+
+func TestGzipRemovesOriginalMetadata(t *testing.T) {
+	fields := []string{"Accept-Ranges", "Content-MD5", "Content-Digest", "Repr-Digest", "Digest"}
+	rec := httptest.NewRecorder()
+	compress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		for _, field := range fields {
+			w.Header().Set(field, "original")
+		}
+		_, _ = io.WriteString(w, "body")
+	})).ServeHTTP(rec, gzipRequest(t))
+	resp := rec.Result()
+	defer resp.Body.Close()
+	for _, field := range fields {
+		if resp.Header.Get(field) != "" {
+			t.Errorf("compressed response retained %s", field)
+		}
+	}
+}
+
+func TestGzipWithoutWrite(t *testing.T) {
+	rec := httptest.NewRecorder()
+	compress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+	})).ServeHTTP(rec, gzipRequest(t))
+	rec.WriteHeader(http.StatusBadGateway)
+	if rec.Code != http.StatusBadGateway || rec.Header().Get("Vary") != "Accept-Encoding" || rec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("response %d %v", rec.Code, rec.Header())
+	}
+}
+
+func TestGzipKeepsIdentityAfterFinalStatus(t *testing.T) {
+	rec := httptest.NewRecorder()
+	compress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "body")
+	})).ServeHTTP(rec, gzipRequest(t))
+	if rec.Body.String() != "body" {
+		t.Fatalf("body %q", rec.Body)
+	}
+}
+
+func TestGzipEarlyFlushSelectsIdentity(t *testing.T) {
+	rec := httptest.NewRecorder()
+	compress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Fatal("missing http.Flusher")
+		}
+		flusher.Flush()
+		if !rec.Flushed || rec.Header().Get("Vary") != "Accept-Encoding" {
+			t.Fatalf("flushed %t, headers %v", rec.Flushed, rec.Header())
+		}
+		_, _ = io.WriteString(w, "body")
+	})).ServeHTTP(rec, gzipRequest(t))
+	if rec.Body.String() != "body" || rec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("response %v, %q", rec.Header(), rec.Body)
 	}
 }
 
@@ -201,6 +269,22 @@ func (w *failingGzipWriter) Write(b []byte) (int, error) {
 	return w.ResponseRecorder.Write(b)
 }
 
+func TestGzipFlushFailure(t *testing.T) {
+	rec := &failingGzipWriter{ResponseRecorder: httptest.NewRecorder()}
+	err := mw.Gzip(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "10")
+		_, _ = io.WriteString(w, "body")
+		rec.fail = true
+		if err := http.NewResponseController(w).Flush(); !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("flush error %v", err)
+		}
+	}))(rec, gzipRequest(t))
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("finish error %v", err)
+	}
+}
+
 func TestGzipCloseFailure(t *testing.T) {
 	rec := &failingGzipWriter{ResponseRecorder: httptest.NewRecorder()}
 	err := mw.Gzip(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -213,25 +297,41 @@ func TestGzipCloseFailure(t *testing.T) {
 	}
 }
 
+func TestGzipIgnoresOverflowingContentLength(t *testing.T) {
+	rec := httptest.NewRecorder()
+	compress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "9223372036854775808")
+		_, _ = io.WriteString(w, "body")
+	})).ServeHTTP(rec, gzipRequest(t))
+	if got, err := readGzip(t, rec.Body.Bytes()); err != nil || got != "body" {
+		t.Fatalf("decompressed %q, %v", got, err)
+	}
+}
+
 func TestGzipChecksDeclaredLength(t *testing.T) {
 	for _, tc := range []struct {
-		name, want string
-		writes     []string
-		rejected   bool
-		cause      error
+		name, length, want string
+		writes             []string
+		rejected           bool
+		cause              error
 	}{
-		{"short", "half", []string{"half"}, false, io.ErrUnexpectedEOF},
-		{"long", "", []string{"more than ten bytes"}, true, http.ErrContentLength},
-		{"long after a full body", "0123456789", []string{"0123456789", "extra"}, true, http.ErrContentLength},
+		{"short", "10", "half", []string{"half"}, false, io.ErrUnexpectedEOF},
+		{"long", "1", "", []string{"ab"}, true, http.ErrContentLength},
+		{"long after a full body", "10", "0123456789", []string{"0123456789", "extra"}, true, http.ErrContentLength},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			var writeErr error
 			err := mw.Gzip(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/plain")
-				w.Header().Set("Content-Length", "10")
+				w.Header().Set("Content-Length", tc.length)
 				for _, s := range tc.writes {
-					_, writeErr = io.WriteString(w, s)
+					var n int
+					n, writeErr = io.WriteString(w, s)
+					if writeErr != nil && n != 0 {
+						t.Errorf("rejected write accepted %d bytes", n)
+					}
 				}
 			}))(rec, gzipRequest(t))
 			if !errors.Is(err, tc.cause) {
@@ -263,6 +363,31 @@ func TestGzipHeadMatchesGet(t *testing.T) {
 		if method == http.MethodHead && length != -1 {
 			t.Errorf("HEAD length %d", length)
 		}
+	}
+}
+
+func TestGzipAllowsFullDuplex(t *testing.T) {
+	server := httptest.NewServer(compress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+			t.Error(err)
+		}
+	})))
+	defer server.Close()
+	exchange(t, server, http.MethodGet)
+}
+
+func TestGzipLeavesHijackedHeadersAlone(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	rec := httptest.NewRecorder()
+	compress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, _, err := http.NewResponseController(w).Hijack(); err != nil {
+			t.Fatal(err)
+		}
+	})).ServeHTTP(hijackWriter{rec, a}, gzipRequest(t))
+	if len(rec.Header()) != 0 {
+		t.Fatalf("headers after hijack %v", rec.Header())
 	}
 }
 
@@ -329,13 +454,15 @@ func exchange(t *testing.T, server *httptest.Server, method string) (header http
 	return resp.Header, resp.ContentLength
 }
 
-func TestGzipCompressesNDJSON(t *testing.T) {
-	rec := httptest.NewRecorder()
-	compress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		_, _ = io.WriteString(w, "{}\n")
-	})).ServeHTTP(rec, gzipRequest(t))
-	if got, err := readGzip(t, rec.Body.Bytes()); got != "{}\n" || err != nil {
-		t.Errorf("decompressed %q, %v", got, err)
+func TestGzipMediaTypes(t *testing.T) {
+	for _, typ := range []string{"application/json", "application/x-ndjson", "application/xml", "application/javascript", "image/svg+xml"} {
+		rec := httptest.NewRecorder()
+		compress(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", typ)
+			_, _ = io.WriteString(w, "{}\n")
+		})).ServeHTTP(rec, gzipRequest(t))
+		if got, err := readGzip(t, rec.Body.Bytes()); got != "{}\n" || err != nil {
+			t.Errorf("%s decompressed %q, %v", typ, got, err)
+		}
 	}
 }

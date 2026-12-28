@@ -95,32 +95,36 @@ func (b LogBuilder) Build() (func(http.Handler) http.Handler, error) {
 			abnormal := true
 			defer func() {
 				var buf [8]slog.Attr
-				attrs := buf[:0]
-				if b.duration {
-					attrs = append(attrs, slog.Duration("duration", time.Since(start)))
-				}
-				if b.status {
-					status := rw.Status()
-					if status == 0 && !abnormal && !rw.Hijacked() {
-						status = http.StatusOK
-					}
-					attrs = append(attrs, slog.Int("status", status))
-				}
-				if b.bytes {
-					attrs = append(attrs, slog.Int64("bytes", rw.Bytes()))
-				}
-				if b.abnormal && abnormal {
-					attrs = append(attrs, slog.Bool("abnormal", true))
-				}
-				if b.hijacked && rw.Hijacked() {
-					attrs = append(attrs, slog.Bool("hijacked", true))
-				}
+				attrs := b.responseAttrs(buf[:0], rw, start, abnormal)
 				b.logger.LogAttrs(ctx, level, "request", b.requestAttrs(attrs, req)...)
 			}()
 			next.ServeHTTP(w, req)
 			abnormal = false
 		})
 	}, nil
+}
+
+func (b LogBuilder) responseAttrs(attrs []slog.Attr, rw *Recorder, start time.Time, abnormal bool) []slog.Attr {
+	if b.duration {
+		attrs = append(attrs, slog.Duration("duration", time.Since(start)))
+	}
+	if b.status {
+		status := rw.Status()
+		if status == 0 && !abnormal && !rw.Hijacked() {
+			status = http.StatusOK
+		}
+		attrs = append(attrs, slog.Int("status", status))
+	}
+	if b.bytes {
+		attrs = append(attrs, slog.Int64("bytes", rw.Bytes()))
+	}
+	if b.abnormal && abnormal {
+		attrs = append(attrs, slog.Bool("abnormal", true))
+	}
+	if b.hijacked && rw.Hijacked() {
+		attrs = append(attrs, slog.Bool("hijacked", true))
+	}
+	return attrs
 }
 
 func (b LogBuilder) requestAttrs(attrs []slog.Attr, req *http.Request) []slog.Attr {

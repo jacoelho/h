@@ -565,3 +565,18 @@ func TestHandleErrorAfterAnOKStatusAborts(t *testing.T) {
 		t.Fatalf("OnError got %v", log.Last(t).Err)
 	}
 }
+
+func TestRejectedChangesDoNotProduceSecondarySetupErrors(t *testing.T) {
+	for _, frozen := range []bool{false, true} {
+		r := newRouter(t, h.Config{})
+		if frozen {
+			handlerOf(t, r)
+			r.Use(nil)
+		} else {
+			r.Group("invalid").Use(nil)
+		}
+		if _, err := r.Handler(); !errors.Is(err, h.ErrSetup) || strings.Contains(err.Error(), "nil middleware") {
+			t.Fatalf("frozen=%v setup error %v", frozen, err)
+		}
+	}
+}
