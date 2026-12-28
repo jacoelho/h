@@ -68,41 +68,36 @@ func newCORSPolicy(origins []string, c CORS) (corsPolicy, error) {
 	}, nil
 }
 
-// wrap answers preflights and adds CORS fields to responses for trusted
-// origins. It sits outside root middleware, so preflights never reach
-// authentication and responses produced by root middleware stay readable.
-func (p corsPolicy) wrap(next http.Handler, c *core) http.Handler {
+// apply sets CORS headers and reports whether it answered a preflight.
+func (p corsPolicy) apply(w http.ResponseWriter, req *http.Request, c *core) bool {
 	if len(p.origins) == 0 {
-		return next
+		return false
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		h := w.Header()
-		serverfield.AddVary(h, "Origin")
-		origin := req.Header.Get("Origin")
-		if origin == "" {
-			next.ServeHTTP(w, req)
-			return
-		}
-		trusted := slices.Contains(p.origins, origin)
-		if req.Method == http.MethodOptions && req.Header.Get("Access-Control-Request-Method") != "" {
-			serverfield.AddVary(h, "Access-Control-Request-Method, Access-Control-Request-Headers")
-			if trusted && c.hasRoute(req, req.Header.Get("Access-Control-Request-Method")) {
-				p.allow(h, origin)
-				h.Set("Access-Control-Allow-Methods", strings.Join(c.allowed(req), ", "))
-				h.Set("Access-Control-Allow-Headers", p.allowHeaders)
-				h.Set("Access-Control-Max-Age", p.maxAge)
-			}
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if trusted {
+	h := w.Header()
+	serverfield.AddVary(h, "Origin")
+	origin := req.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	trusted := slices.Contains(p.origins, origin)
+	if req.Method == http.MethodOptions && req.Header.Get("Access-Control-Request-Method") != "" {
+		serverfield.AddVary(h, "Access-Control-Request-Method, Access-Control-Request-Headers")
+		if trusted && c.hasRoute(req, req.Header.Get("Access-Control-Request-Method")) {
 			p.allow(h, origin)
-			if p.expose != "" {
-				h.Set("Access-Control-Expose-Headers", p.expose)
-			}
+			h.Set("Access-Control-Allow-Methods", strings.Join(c.allowed(req), ", "))
+			h.Set("Access-Control-Allow-Headers", p.allowHeaders)
+			h.Set("Access-Control-Max-Age", p.maxAge)
 		}
-		next.ServeHTTP(w, req)
-	})
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	if trusted {
+		p.allow(h, origin)
+		if p.expose != "" {
+			h.Set("Access-Control-Expose-Headers", p.expose)
+		}
+	}
+	return false
 }
 
 func (p corsPolicy) allow(h http.Header, origin string) {

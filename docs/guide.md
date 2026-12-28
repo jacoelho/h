@@ -195,6 +195,7 @@ The router refuses some requests itself, with a `*h.RequestError`:
 - 406 for an `Accept` it cannot satisfy
 - 403 for a refused cross-origin request (`h.ErrCrossOrigin`)
 - with `Fallback`, 404 (`h.ErrNoRoute`) and 405 (`h.ErrMethodNotAllowed`)
+- with `Static`, 404 (`fs.ErrNotExist`) and 403 (`fs.ErrPermission`)
 
 A path, query or header value that fails `Parse` is a `*h.ParamsError`. It is answered with 400, or with 404 for a path value. It wraps each parser's error, so a `RequestErrors` mapper can match one.
 
@@ -354,17 +355,35 @@ Responses up to `SpillAt` bytes are buffered and sent with `Content-Length`. A w
 
 Once the response has started, an error aborts the connection. The client then sees a failed response, rather than a truncated one that looks complete.
 
+## Serve static files
+
+<!-- example: static -->
+
+```go
+r.Static("/assets", os.DirFS("public"))
+```
+
+`Static` registers a GET route with implicit HEAD. The prefix is relative to the router or group, including groups with wildcards. Use `/` for the whole subtree. Route options apply as they do for `Handle`, including `h.Use(mw.Gzip)`.
+
+Pass an `fs.FS` with seekable files, such as an embedded directory selected with `fs.Sub`. Publish only a dedicated tree. Dotfiles are accessible and `os.DirFS` follows symlinks outside the tree. The caller owns the filesystem and must keep it open while serving.
+
+Directory URLs end in a slash and serve `index.html`. A direct request for the index redirects to the directory. Missing files and directories without an index return 404. There are no directory listings. Encoded slashes anywhere in the request path return 404. Access denied by the filesystem gives 403. `http.ServeContent` handles ranges and conditional requests. It answers a range it cannot satisfy with a plain-text 416.
+
+Files from `embed.FS` have no modification time, so their responses carry no `Last-Modified`. Set an `ETag` in middleware if clients should revalidate them without downloading them again.
+
+`Cache-Control` and `Last-Modified` fields that middleware sets before calling the next handler also go out with 404 and other problems. Do not set a long `Cache-Control` lifetime for paths that may be missing, because caches can then keep the 404.
+
+`Static` at `/` cannot be combined with `Fallback` on a group below it, because their patterns conflict and `Handler` returns a setup error. Serve the files under their own prefix instead. When a group has both `Static` at `/` and `Fallback`, the group's prefix without a final slash gets the fallback's 404. Without `Fallback`, it redirects to the directory.
+
 ## Write the response yourself
 
-For a handler that must write the response itself, such as one serving files, use `Handle`. An error it returns before writing is answered as a problem:
+Use `Handle` when a handler writes the response itself. An error it returns before writing is answered as a problem. For example, to allow directory listings, mount the standard file server directly:
 
 <!-- example: handle -->
 
 ```go
-r.Handle("GET", "/static/{file...}", func(w http.ResponseWriter, req *http.Request) error {
-	http.ServeFileFS(w, req, os.DirFS("static"), req.PathValue("file"))
-	return nil
-})
+files := http.StripPrefix("/static", http.FileServerFS(os.DirFS("static")))
+r.Handle("GET", "/static/{file...}", h.Raw(files.ServeHTTP))
 ```
 
 `h.Raw` adapts a handler that returns no error. Pass it a plain function, or an `http.Handler`'s method value:
@@ -443,7 +462,7 @@ There are two kinds:
 - `h.Middleware` wraps an `http.Handler` and returns a function that can return an error, the shape `Handle` takes.
 - Standard `net/http` middleware is `func(http.Handler) http.Handler`. Adapt it with `h.Std`.
 
-Requests pass through the layers in this order:
+Requests pass through the layers in this order. `Config.OnRequest` measures around all of them:
 
 1. When `Config.TrustedOrigins` is set, CORS answers preflights.
 2. Root middleware sees all other requests, including those that match no route.
@@ -536,11 +555,22 @@ Paths, query values and client-supplied request IDs can contain personal data or
 - **Patterns of redirects:** access logging reads the pattern at exit, after the mux may have updated it. It misses the pattern of a redirect when middleware inside it replaces the request, as `mw.Timeout`, `mw.RequestID` and `mw.Limit` do.
 - **CONNECT:** only method-qualified patterns are logged, because the mux can put a literal redirect path in that field.
 - **CORS preflights:** when `Config.TrustedOrigins` is set, they do not reach `r.Use`. To log them, wrap the built handler with `access(handler)` instead. A preflight has no route match. Keep authentication inside the router.
-- **Status:** when a panic unwinds before a final status was visible, the log reports status zero. On a normal return with no writes it reports 200, except after hijack.
+- **Status:** when a panic unwinds before a final status was visible, the log reports status zero. On a normal return with no writes it reports 200, except after hijack or a failed transport flush.
 
 ### Record custom metrics
 
+Set `Config.OnRequest` to a `func(h.RequestStats)` to receive one measurement per request, including preflights and aborts. The callback runs synchronously on the serving goroutine. It must support concurrent calls, return promptly and never panic. The [runnable example](../example_metrics_test.go) uses atomic counters and fixed latency buckets. The application owns aggregation and export.
+
+- `Route` is the explicit registration matched before root middleware, even if middleware rejects or rewrites the request. Implicit HEAD shares GET. Misses, fallbacks, automatic redirects and preflights answered by CORS share the zero route. Use `Routes()` and this extra bucket to bound the number of counters.
+- `Status` includes the implicit 200 on normal return. It is zero if no final status is known after an abort, hijack or failed transport flush.
+- `Bytes` counts body bytes accepted by the outer writer after compression. It does not measure delivery to the client. For HEAD it includes the body that net/http discards.
+- `Duration` includes middleware and excludes the callback. `Abnormal` means the handler did not return normally. A recovered panic answered with a 500 counts as a normal return. `Hijacked` records successful connection takeover.
+
+For measurements at a particular middleware boundary, use the recorder.
+
 Wrap the writer with `rec := mw.Record(w)` and pass it to `next.ServeHTTP(rec, req)`. Then read `rec.Status()`, `rec.Bytes()` and `rec.Hijacked()`.
+
+An unsupported flush leaves the status unchanged. A transport failure can occur after headers have been committed. If the final status was unknown then, it stays unknown, including for access logging. The router aborts if asked to answer an error after such a flush. Use `http.ResponseController` to check flush and hijack support. The recorder always implements both interfaces.
 
 A recorder sees only writes through it. Place it outside compression to count compressed bytes. It cannot observe a status sent directly on a hijacked socket.
 
@@ -549,7 +579,7 @@ A recorder sees only writes through it. Place it outside compression to count co
 Do not add recovery middleware: the router already recovers. It covers endpoints, `Handle` and registered middleware running on the request goroutine.
 
 - Before a final response, a panic produces a 500 problem.
-- After a final status, write, successful flush or hijack, the router reports the panic and aborts the response.
+- After a final status, write, flush that may have committed headers, or hijack, the router reports the panic and aborts the response.
 - A deliberate `http.ErrAbortHandler` passes through unchanged.
 
 `OnError` receives the panic and stack through `*h.PanicError`. The router recovers around each middleware and each handler. So `OnError` gets the request that middleware or handler received, including context added by outer middleware. The problem formats are those of its scope.
@@ -623,7 +653,7 @@ Annotate: func(f h.Failure) problem.Problem {
 },
 ```
 
-`Config.OnError` observes every failure and gets its own copy of the problem. An error found after the response was sent arrives with the zero `Problem`. Failing to remove multipart temporary files is one such error.
+`Config.OnError` observes every failure and gets its own copy of the problem. An error found after the response was sent arrives with the zero `Problem`. Failing to remove multipart temporary files or to close a static file is one such error.
 
 Most failures are refusals and mapped domain errors that need no log entry. Log the ones answered with a 5xx status. Also log the ones `f.Hidden()` reports, whose status does not show them, such as a panic or a stream that failed after it started:
 

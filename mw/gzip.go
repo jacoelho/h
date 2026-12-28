@@ -240,7 +240,7 @@ func (g *gzipWriter) FlushError() error {
 		}
 	}
 	err := http.NewResponseController(g.ResponseWriter).Flush()
-	if err == nil {
+	if httpresponse.FlushStarted(err) {
 		g.started = true
 	}
 	return err
