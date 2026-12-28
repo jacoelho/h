@@ -273,7 +273,7 @@ func TestPanicBecomesProblem(t *testing.T) {
 	var log htest.Errors
 	r := newRouter(t, h.Config{OnError: log.OnError})
 	var status int
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			rec := httptest.NewRecorder()
 			next.ServeHTTP(rec, req)
@@ -282,7 +282,7 @@ func TestPanicBecomesProblem(t *testing.T) {
 			w.WriteHeader(rec.Code)
 			_, _ = w.Write(rec.Body.Bytes())
 		})
-	})
+	}))
 	r.Get("/boom", func(context.Context, h.Request[h.Empty]) (h.Response[item], error) { panic("boom") })
 	r.Get("/abort", func(context.Context, h.Request[h.Empty]) (h.Response[item], error) { panic(http.ErrAbortHandler) })
 

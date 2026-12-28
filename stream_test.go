@@ -567,3 +567,30 @@ func TestARawBodyRouteAnswersWhileTheClientIsStillSending(t *testing.T) {
 		t.Fatalf("second echo %q, %v", line, err)
 	}
 }
+
+type splitEncoder struct{}
+
+func (splitEncoder) CanEncode(reflect.Type) bool { return true }
+func (splitEncoder) Encode(w io.Writer, _ any) error {
+	if _, err := io.WriteString(w, "first"); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, "second")
+	return err
+}
+
+func TestSpillAcrossWrites(t *testing.T) {
+	set := codec.NewSet()
+	if err := set.Encodes(splitEncoder{}, "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{4, 5, 10, 11} {
+		r := newRouter(t, h.Config{SpillAt: limit, Codecs: set})
+		r.Get("/", respond(h.OK(item{})))
+		w := send(t, r, call{method: "GET", target: "/"})
+		w.Expect(t, http.StatusOK)
+		if w.Body.String() != "firstsecond" || (w.Header().Get("Content-Length") == "11") != (limit == 11) {
+			t.Fatalf("limit %d: %q %v", limit, w.Body, w.Header())
+		}
+	}
+}

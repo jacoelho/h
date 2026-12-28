@@ -25,9 +25,11 @@ func kibPayload() []byte {
 	return b
 }
 
-func passThrough(next http.Handler) http.Handler {
+func forward(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { next.ServeHTTP(w, req) })
 }
+
+var passThrough = h.Std(forward)
 
 func benchServe(b *testing.B, handler http.Handler, body []byte, accept string) {
 	b.Helper()
@@ -74,7 +76,7 @@ func BenchmarkB1Adapter(b *testing.B) {
 			w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 			_, _ = w.Write(buf.Bytes())
 		})
-		benchServe(b, http.NewCrossOriginProtection().Handler(passThrough(mux)), body, "")
+		benchServe(b, http.NewCrossOriginProtection().Handler(forward(mux)), body, "")
 	})
 }
 

@@ -157,7 +157,7 @@ func parseAccept(out []accepted, values []string) ([]accepted, bool) {
 			if !ok {
 				continue
 			}
-			q, ok := qvalue(params)
+			q, ok := Quality(params)
 			if !ok {
 				continue
 			}
@@ -167,7 +167,9 @@ func parseAccept(out []accepted, values []string) ([]accepted, bool) {
 	return out, present
 }
 
-func qvalue(params string) (int, bool) {
+// Quality returns the q parameter in thousandths, defaulting to 1000.
+// It reports false for malformed weights.
+func Quality(params string) (int, bool) {
 	q := 1000
 	for p := range strings.SplitSeq(params, ";") {
 		name, value, _ := strings.Cut(p, "=")

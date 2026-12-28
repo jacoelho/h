@@ -25,19 +25,23 @@ type spillWriter struct {
 }
 
 func (s *spillWriter) Write(p []byte) (int, error) {
-	if s.x.tw.wrote {
+	if s.x.tw.Started {
+		return s.x.tw.Write(p)
+	}
+	var buffered int
+	if s.buf != nil {
+		buffered = s.buf.Len()
+	}
+	if len(p) > s.limit-buffered {
+		if err := s.commit(); err != nil {
+			return 0, err
+		}
 		return s.x.tw.Write(p)
 	}
 	if s.buf == nil {
 		s.buf = spillBuffers.Get().(*bytes.Buffer) //nolint:errcheck,forcetypeassert,revive // spillBuffers holds only *bytes.Buffer.
 	}
-	s.buf.Write(p)
-	if s.buf.Len() > s.limit {
-		if err := s.commit(); err != nil {
-			return 0, err
-		}
-	}
-	return len(p), nil
+	return s.buf.Write(p)
 }
 
 // Flush sends the status and everything written so far. A connection that
@@ -54,7 +58,7 @@ func (s *spillWriter) Flush() error {
 }
 
 func (s *spillWriter) commit() error {
-	if s.x.tw.wrote {
+	if s.x.tw.Started {
 		return nil
 	}
 	s.x.start()
@@ -68,7 +72,7 @@ func (s *spillWriter) commit() error {
 
 // finish sends a body that never passed the limit, with its length.
 func (s *spillWriter) finish() error {
-	if s.x.tw.wrote {
+	if s.x.tw.Started {
 		return nil
 	}
 	n := 0

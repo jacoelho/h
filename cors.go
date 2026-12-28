@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jacoelho/h/internal/serverfield"
 )
 
 // CORS configures cross-origin resource sharing (Fetch standard, CORS
@@ -75,7 +77,7 @@ func (p corsPolicy) wrap(next http.Handler, c *core) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		h := w.Header()
-		addVary(h, "Origin")
+		serverfield.AddVary(h, "Origin")
 		origin := req.Header.Get("Origin")
 		if origin == "" {
 			next.ServeHTTP(w, req)
@@ -83,7 +85,7 @@ func (p corsPolicy) wrap(next http.Handler, c *core) http.Handler {
 		}
 		trusted := slices.Contains(p.origins, origin)
 		if req.Method == http.MethodOptions && req.Header.Get("Access-Control-Request-Method") != "" {
-			addVary(h, "Access-Control-Request-Method, Access-Control-Request-Headers")
+			serverfield.AddVary(h, "Access-Control-Request-Method, Access-Control-Request-Headers")
 			if trusted && c.hasRoute(req, req.Header.Get("Access-Control-Request-Method")) {
 				p.allow(h, origin)
 				h.Set("Access-Control-Allow-Methods", strings.Join(c.allowed(req), ", "))

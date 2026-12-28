@@ -118,6 +118,7 @@ linters:
           allow:
             - $gostd
             - github.com/jacoelho/h/codec$
+            - github.com/jacoelho/h/internal/httpresponse$
             - github.com/jacoelho/h/internal/media$
             - github.com/jacoelho/h/internal/serverfield$
             - github.com/jacoelho/h/problem$
@@ -150,10 +151,22 @@ linters:
             - github.com/jacoelho/h$
             - github.com/jacoelho/h/problem$
 
-        stdlib-only-production:
+        mw-production:
           list-mode: strict
           files:
             - "**/h/mw/*.go"
+            - "!**/*_test.go"
+          allow:
+            - $gostd
+            - github.com/jacoelho/h$
+            - github.com/jacoelho/h/internal/httpresponse$
+            - github.com/jacoelho/h/internal/media$
+            - github.com/jacoelho/h/internal/serverfield$
+
+        stdlib-only-production:
+          list-mode: strict
+          files:
+            - "**/h/internal/httpresponse/*.go"
             - "**/h/internal/media/*.go"
             - "**/h/internal/serverfield/*.go"
             - "!**/*_test.go"

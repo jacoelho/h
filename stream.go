@@ -198,7 +198,7 @@ func (s *StreamWriter) Flush() error {
 }
 
 func (s *StreamWriter) start() {
-	if s.x != nil && !s.x.tw.wrote {
+	if s.x != nil && !s.x.tw.Started {
 		s.x.start()
 	}
 }

@@ -15,17 +15,50 @@ import (
 	"strings"
 
 	"github.com/jacoelho/h/codec"
+	"github.com/jacoelho/h/internal/httpresponse"
 	"github.com/jacoelho/h/problem"
 )
 
-// Middleware wraps a handler with behaviour of its own.
-type Middleware func(http.Handler) http.Handler
+// Middleware wraps next with behaviour of its own. An error it returns is
+// answered like one from Handle, through the mappers, problem formats,
+// Annotate and OnError of the scope it is registered on. Std adapts standard
+// net/http middleware.
+type Middleware func(next http.Handler) func(http.ResponseWriter, *http.Request) error
 
-func chain(ms []Middleware, h http.Handler) http.Handler {
-	for _, m := range slices.Backward(ms) {
-		h = m(h)
+// Std adapts net/http middleware, which reports no errors, for Use. A nil m
+// gives nil, which registration reports.
+func Std(m func(http.Handler) http.Handler) Middleware {
+	if m == nil {
+		return nil
 	}
-	return h
+	return func(next http.Handler) func(http.ResponseWriter, *http.Request) error {
+		handler := m(next)
+		if handler == nil {
+			return nil
+		}
+		return Raw(handler.ServeHTTP)
+	}
+}
+
+func chain(ms []Middleware, h http.Handler, rs *resolver) (http.Handler, error) {
+	for _, m := range slices.Backward(ms) {
+		fn := m(h)
+		if fn == nil {
+			return nil, errors.New("middleware returned a nil handler")
+		}
+		h = contained(fn, rs)
+	}
+	return h, nil
+}
+
+// contained gives one middleware a recovery boundary of its own, so its
+// failure is answered with the request and writer it saw, and middleware
+// outside it sees the answer.
+func contained(fn func(http.ResponseWriter, *http.Request) error, rs *resolver) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		tw := track(w, rs)
+		tw.run(req, func() error { return fn(tw, req) })
+	})
 }
 
 // Config holds the settings of a router. The zero Config is usable.
@@ -36,8 +69,8 @@ type Config struct {
 	// Errors translates errors no route or group mapper knows. The zero
 	// Mapper knows none.
 	Errors problem.Mapper
-	// RequestErrors describes the requests the router refuses itself when
-	// no route or group mapper does; see the RequestErrors option.
+	// RequestErrors describes the requests the router or middleware refuses
+	// with a *RequestError when no route or group mapper does; see the RequestErrors option.
 	RequestErrors problem.Mapper
 	// Codecs are the codecs routes negotiate between unless the Codecs
 	// option sets others for them; nil means
@@ -82,8 +115,8 @@ type Config struct {
 var ErrSetup = errors.New("h: invalid setup")
 
 // Router collects routes, groups and middleware, and builds the handler
-// that serves them with Handler. Registration records mistakes instead of
-// failing at once; Handler reports them all. A Router is not safe for
+// that serves them with Handler. Registration records mistakes for
+// Handler or Routes to report. A Router is not safe for
 // concurrent use.
 type Router struct {
 	core   *core
@@ -96,6 +129,7 @@ type Router struct {
 type core struct {
 	csrf   *http.CrossOriginProtection
 	served *served
+	root   *resolver
 	cors   corsPolicy
 	base   string
 	use    []Middleware
@@ -110,6 +144,7 @@ type core struct {
 type served struct {
 	handler http.Handler
 	mux     *http.ServeMux
+	routes  []Route
 	methods []string // registered methods, HEAD with GET, for Allow fields
 }
 
@@ -169,7 +204,7 @@ func New(cfg Config) (*Router, error) {
 	if c.cors, err = newCORSPolicy(cfg.TrustedOrigins, cfg.CORS); err != nil {
 		return nil, err
 	}
-	if _, err := newResolver(mapping{}, cfg.ProblemFormats, nil, nil); err != nil {
+	if c.root, err = newResolver(mapping{domain: []problem.Mapper{cfg.Errors}, refusals: []problem.Mapper{cfg.RequestErrors}}, cfg.ProblemFormats, cfg.Annotate, cfg.OnError); err != nil {
 		return nil, fmt.Errorf("h: Config.ProblemFormats: %w", err)
 	}
 	return &Router{core: c}, nil
@@ -213,8 +248,9 @@ func (r *Router) Group(prefix string, opts ...Option) *Router {
 }
 
 // Use wraps handlers with ms, the first outermost. On the root router it
-// wraps every request, including those no route matches; on a group it
-// wraps all the group's routes, whether registered before or after.
+// wraps requests after CORS handles preflights, including unmatched ones.
+// On a group it wraps all the group's routes, whether registered before
+// or after. A middleware error or panic is handled like an endpoint's.
 func (r *Router) Use(ms ...Middleware) {
 	if !r.mutable("Use") {
 		return
@@ -230,15 +266,15 @@ func (r *Router) Use(ms ...Middleware) {
 	r.level.use = append(r.level.use, ms...)
 }
 
-// mutable reports whether r may still change. A change after Handler is
-// recorded as a mistake; a change to a broken group is dropped, its mistake
+// mutable reports whether r may still change. A change after Handler or
+// Routes is recorded as a mistake; a change to a broken group is dropped, its mistake
 // being recorded already. Every exported mutator asks first.
 func (r *Router) mutable(change string) bool {
 	if r.broken {
 		return false
 	}
 	if r.core.served != nil {
-		r.core.failf("%s after Handler", change)
+		r.core.failf("%s after Handler or Routes", change)
 		return false
 	}
 	return true
@@ -248,12 +284,30 @@ func (r *Router) mutable(change string) bool {
 // "/sous-chef/".
 func (r *Router) Mount() string { return r.core.base + "/" }
 
+// Route describes one explicit registration.
+type Route struct {
+	Method string
+	// Pattern includes the base and group prefixes and any exact trailing
+	// slash marker ({$}), without the method.
+	Pattern string
+}
+
+// Routes builds the handler like Handler, freezing registration. It returns
+// a copy of all explicit routes in registration order, including those from
+// other groups. Implicit HEAD matches and fallbacks are omitted.
+func (r *Router) Routes() ([]Route, error) {
+	if _, err := r.Handler(); err != nil {
+		return nil, err
+	}
+	return slices.Clone(r.core.served.routes), nil
+}
+
 // Handler builds the handler serving every registered route, or returns
 // every setup mistake, joined and each wrapping ErrSetup. The handler
 // answers CORS first, then runs the root middleware, then matches the
 // route, which checks cross-site request forgery before its group
 // middleware and endpoint; it is safe for concurrent use. Handler builds once: later calls return the same result, and
-// any change made after the first call (a route, group, middleware or
+// any change made after the first call to Handler or Routes (a route, group, middleware or
 // fallback) is not applied and is reported as a mistake by later calls.
 func (r *Router) Handler() (http.Handler, error) {
 	c := r.core
@@ -267,24 +321,26 @@ func (r *Router) Handler() (http.Handler, error) {
 }
 
 func (c *core) build() *served {
-	mux := http.NewServeMux()
+	s := &served{mux: http.NewServeMux()}
 	for _, p := range c.routes {
-		c.install(mux, p)
+		c.install(s, p)
 	}
-	methods := registeredMethods(c.routes)
 	c.routes = nil
-	return &served{handler: c.wrap(mux), mux: mux, methods: methods}
+	s.methods = registeredMethods(s.routes)
+	s.handler = c.wrap(s.mux)
+	if c.cfg.OnError != nil {
+		s.handler = propagateObserverPanic(s.handler)
+	}
+	return s
 }
 
 // registeredMethods lists the methods routes were registered for, the
 // common ones in their usual order and any others after them, sorted. GET
 // brings HEAD, which ServeMux answers with the GET route.
-func registeredMethods(routes []pending) []string {
+func registeredMethods(routes []Route) []string {
 	seen := map[string]bool{}
 	for _, p := range routes {
-		if !p.fallback {
-			seen[p.method] = true
-		}
+		seen[p.Method] = true
 	}
 	if seen[http.MethodGet] {
 		seen[http.MethodHead] = true
@@ -302,7 +358,11 @@ func registeredMethods(routes []pending) []string {
 // wrap puts the router-wide handlers around mux: CORS, then the root
 // middleware.
 func (c *core) wrap(mux *http.ServeMux) http.Handler {
-	inner := chain(c.use, http.Handler(mux))
+	inner, err := chain(c.use, mux, c.root)
+	if err != nil {
+		c.failf("Use: %v", err)
+		return mux
+	}
 	if len(c.use) == 0 {
 		return c.cors.wrap(inner, c)
 	}
@@ -315,20 +375,20 @@ func (c *core) wrap(mux *http.ServeMux) http.Handler {
 	return c.cors.wrap(withPattern, c)
 }
 
-func (c *core) install(mux *http.ServeMux, p pending) {
+func (c *core) install(s *served, p pending) {
 	res, err := p.r.resolve(p.own)
 	if err != nil {
 		c.failf("%s %s: %v", p.method, p.path, err)
 		return
 	}
 	var patterns []string
+	var full string
 	if p.fallback {
 		patterns = append(patterns, c.base+p.r.prefix+"/")
 		if exact := c.base + p.r.prefix; exact != "" {
 			patterns = append(patterns, exact)
 		}
 	} else {
-		var full string
 		full, err = p.r.full(p.path)
 		if err != nil {
 			c.failf("%s %q: %v", p.method, p.path, err)
@@ -341,16 +401,22 @@ func (c *core) install(mux *http.ServeMux, p pending) {
 		c.failf("route %q: %v", patterns[0], err)
 		return
 	}
-	h = chain(res.use, h)
+	if h, err = chain(res.use, h, res.resolver); err != nil {
+		c.failf("route %q: %v", patterns[0], err)
+		return
+	}
 	if !res.bypass {
 		h = c.protect(h, res.resolver)
 	}
 	h = route{Handler: h, fallback: p.fallback}
 	for _, pattern := range patterns {
-		if err := handle(mux, pattern, h); err != nil {
+		if err := handle(s.mux, pattern, h); err != nil {
 			c.failf("%v", err)
 			return
 		}
+	}
+	if !p.fallback {
+		s.routes = append(s.routes, Route{Method: p.method, Pattern: full})
 	}
 }
 
@@ -361,7 +427,7 @@ func (c *core) install(mux *http.ServeMux, p pending) {
 func (c *core) protect(h http.Handler, rs *resolver) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if err := c.csrf.Check(req); err != nil {
-			rs.fail(w, req, &RequestError{Status: http.StatusForbidden, Err: fmt.Errorf("%w: %w", ErrCrossOrigin, err)})
+			track(w, rs).answer(req, &RequestError{Status: http.StatusForbidden, Err: fmt.Errorf("%w: %w", ErrCrossOrigin, err)})
 			return
 		}
 		h.ServeHTTP(w, req)
@@ -441,7 +507,7 @@ func (r *Router) resolve(own level) (resolved, error) {
 	}
 	slices.Reverse(levels)
 	levels = append(levels, own)
-	var m mapping
+	m := r.core.root.mapping
 	formats := cfg.ProblemFormats
 	for _, l := range levels {
 		m.domain = append(slices.Clone(l.mappers), m.domain...)
@@ -470,8 +536,6 @@ func (r *Router) resolve(own level) (resolved, error) {
 		res.use = append(res.use, l.use...)
 		res.bypass = l.bypass
 	}
-	m.domain = append(m.domain, cfg.Errors)
-	m.refusals = append(m.refusals, cfg.RequestErrors)
 	rs, err := newResolver(m, formats, cfg.Annotate, cfg.OnError)
 	if err != nil {
 		return resolved{}, err
@@ -481,7 +545,7 @@ func (r *Router) resolve(own level) (resolved, error) {
 }
 
 func (r *Router) full(p string) (string, error) {
-	if (p == "" || p == "/") && r.parent != nil {
+	if (p == "" || p == "/") && r.prefix != "" {
 		return r.core.base + r.prefix, nil
 	}
 	if p == "" {
@@ -555,12 +619,12 @@ func (r *Router) Handle(method, path string, fn func(http.ResponseWriter, *http.
 	}
 	r.register(method, path, opts, func(res resolved, _ string) (http.Handler, error) {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			tw := &trackingWriter{ResponseWriter: w}
-			tw.inherit()
-			req.Body = newBodyReader(w, req, res.maxBody)
-			if err := contain(func() error { return fn(tw, req) }); err != nil {
-				tw.answer(req, res.resolver, err)
+			tw, body := requestStorage[trackingWriter](req)
+			tw.begin(w, res.resolver)
+			if body != nil {
+				body.bind(w, req, res.maxBody)
 			}
+			tw.run(req, func() error { return fn(tw, req) })
 		}), nil
 	})
 }
@@ -604,45 +668,51 @@ func (r *Router) Fallback() {
 		build: func(res resolved, _ string) (http.Handler, error) {
 			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if methods := c.allowed(req); len(methods) > 0 {
-					p, canceled, report := res.resolver.resolve(req, &RequestError{Status: http.StatusMethodNotAllowed, Err: ErrMethodNotAllowed})
-					if p.Status == http.StatusMethodNotAllowed {
-						p.Header = p.Header.Clone()
-						if p.Header == nil {
-							p.Header = http.Header{}
-						}
-						p.Header.Set("Allow", strings.Join(methods, ", "))
-					}
-					res.resolver.observe(req, report, p)
-					res.resolver.write(w, req, p, canceled)
+					track(w, res.resolver).answer(req, &RequestError{Status: http.StatusMethodNotAllowed, Err: ErrMethodNotAllowed}, methods...)
 					return
 				}
-				res.resolver.fail(w, req, &RequestError{Status: http.StatusNotFound, Err: ErrNoRoute})
+				track(w, res.resolver).answer(req, &RequestError{Status: http.StatusNotFound, Err: ErrNoRoute})
 			}), nil
 		}})
 }
 
-// trackingWriter is the one owner of whether a response has started: every
-// write, final status, successful flush and hijack goes through it.
+// trackingWriter owns whether the response has started through one recovery
+// boundary. Boundaries nest, and middleware between them can write to an
+// outer one, so httpresponse.Started decides for the whole response.
 type trackingWriter struct {
 	http.ResponseWriter
+	// resolver answers a failure within the boundary.
+	resolver *resolver
 	// writeErr is the first error a write or flush to the client returned,
 	// kept so a failure after the response started is told apart from the
 	// connection's, whatever order the server cancels the request's
 	// context in.
 	writeErr error
-	wrote    bool
-	// inherited marks the representation fields (representationFields)
+	// inherited holds the representation fields (representationFields)
 	// already set when the route was entered, by middleware outside it: a
-	// problem keeps those, since that middleware also shapes the problem's
+	// problem restores those, since that middleware also shapes the problem's
 	// body, as a compressing writer does.
-	inherited uint8
+	inherited []field
+	httpresponse.State
 }
 
-func (t *trackingWriter) inherit() {
+type field struct {
+	name   string
+	values []string
+}
+
+func track(w http.ResponseWriter, rs *resolver) *trackingWriter {
+	t := &trackingWriter{}
+	t.begin(w, rs)
+	return t
+}
+
+func (t *trackingWriter) begin(w http.ResponseWriter, rs *resolver) {
+	t.ResponseWriter, t.resolver = w, rs
 	h := t.Header()
-	for i, k := range representationFields {
-		if _, ok := h[k]; ok {
-			t.inherited |= 1 << i
+	for _, k := range representationFields {
+		if v, ok := h[k]; ok {
+			t.inherited = append(t.inherited, field{k, slices.Clone(v)})
 		}
 	}
 }
@@ -650,23 +720,33 @@ func (t *trackingWriter) inherit() {
 // WriteHeader sends the status. An informational status (1xx other than
 // 101) leaves the response unstarted, since a final status may follow.
 func (t *trackingWriter) WriteHeader(code int) {
-	if code >= 200 || code == http.StatusSwitchingProtocols {
-		t.wrote = true
+	if httpresponse.Final(code) {
+		t.Started = true
 	}
 	t.ResponseWriter.WriteHeader(code)
 }
 
 // answer reports err: as a problem while nothing was sent, otherwise by
 // aborting the connection.
-func (t *trackingWriter) answer(req *http.Request, rs *resolver, err error) {
-	if t.wrote {
-		abort(req, rs, err, t.connectionLost(req, err))
+func (t *trackingWriter) answer(req *http.Request, err error, allowed ...string) {
+	if httpresponse.Started(t) {
+		t.abort(req, err)
 	}
-	rs.fail(t, req, err)
+	rs := t.resolver
+	p, canceled, report := rs.resolve(req, err)
+	if len(allowed) > 0 && p.Status == http.StatusMethodNotAllowed {
+		p.Header = p.Header.Clone()
+		if p.Header == nil {
+			p.Header = http.Header{}
+		}
+		p.Header.Set("Allow", strings.Join(allowed, ", "))
+	}
+	rs.observe(req, report, p)
+	rs.write(t, req, p, canceled)
 }
 
 func (t *trackingWriter) Write(b []byte) (int, error) {
-	t.wrote = true
+	t.Started = true
 	n, err := t.ResponseWriter.Write(b)
 	if err != nil && t.writeErr == nil {
 		t.writeErr = err
@@ -690,7 +770,7 @@ func (t *trackingWriter) FlushError() error {
 		}
 		return err
 	}
-	t.wrote = true
+	t.Started = true
 	return nil
 }
 
@@ -699,7 +779,7 @@ func (t *trackingWriter) FlushError() error {
 func (t *trackingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, brw, err := http.NewResponseController(t.ResponseWriter).Hijack()
 	if err == nil {
-		t.wrote = true
+		t.Started = true
 	}
 	return conn, brw, err
 }
@@ -740,21 +820,32 @@ func serverWriteError(err error) bool {
 // abort reports a failure after the response started and cuts the
 // connection, so the client sees a failed response rather than a short one
 // that ends cleanly.
-func abort(req *http.Request, rs *resolver, err error, lost bool) {
-	if lost {
+func (t *trackingWriter) abort(req *http.Request, err error) {
+	if t.connectionLost(req, err) {
 		err = fmt.Errorf("%w: %w", errConnectionLost, err)
 	}
-	rs.observe(req, fmt.Errorf("%w: %w", ErrEncodeAfterCommit, err), problem.Problem{})
-	panic(http.ErrAbortHandler)
+	t.resolver.observe(req, fmt.Errorf("%w: %w", ErrEncodeAfterCommit, err), problem.Problem{})
+	httpresponse.Abort(t)
 }
 
-// contain runs f and returns a panic it raises as a *PanicError, so the
-// caller answers it outside the recovery and a panic while answering, such
-// as one in OnError, reaches net/http.
-func contain(f func() error) (err error) {
+// run is a recovery boundary: it calls f and answers its error or panic.
+func (t *trackingWriter) run(req *http.Request, f func() error) {
+	if err := t.contain(f); err != nil {
+		t.answer(req, err)
+	}
+}
+
+// contain runs f and returns a panic it raises as a *PanicError, so run
+// answers it outside the recovery and a panic while answering, such as one
+// in OnError, reaches net/http. An abort that middleware recovered is
+// raised again: the response is cut short and must not end cleanly.
+func (t *trackingWriter) contain(f func() error) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
 			err = panicError(v)
+		}
+		if err == nil && t.Aborted {
+			panic(http.ErrAbortHandler)
 		}
 	}()
 	return f()
@@ -763,6 +854,9 @@ func contain(f func() error) (err error) {
 // panicError turns a recovered value into a *PanicError, re-raising
 // http.ErrAbortHandler, which net/http handles itself.
 func panicError(v any) error {
+	if _, ok := v.(observerPanic); ok {
+		panic(v)
+	}
 	if v == http.ErrAbortHandler { //nolint:errorlint // net/http matches the recovered value by identity, not by wrapping.
 		panic(v)
 	}
