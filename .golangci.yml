@@ -109,7 +109,7 @@ linters:
             - pkg: encoding/json$
               desc: use encoding/json/v2 and encoding/json/jsontext
 
-        # Production code never imports htest or mw (README, "Find the code").
+        # Production code never imports htest or mw (CONTRIBUTING.md, "Find the code").
         h-production:
           list-mode: strict
           files:
