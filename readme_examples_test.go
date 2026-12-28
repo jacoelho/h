@@ -204,7 +204,7 @@ func ExampleString() {
 	r, _ := h.New(h.Config{})
 	r.Get("/orders", h.Bind(func(p *h.Params, _ h.Empty) string {
 		// README begin text-default
-		order := cmp.Or(p.QueryOr("sort", "", h.String), "name") // "name" when absent or empty
+		order := cmp.Or(p.QueryOr("sort", "", h.String), "name")
 		// README end
 		return order
 	}, func(_ context.Context, order string) (string, error) { return "by " + order, nil }))

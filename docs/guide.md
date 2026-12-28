@@ -105,7 +105,7 @@ Text needs no pointer, because `h.String` accepts an empty value. Use `cmp.Or` t
 <!-- example: text-default -->
 
 ```go
-order := cmp.Or(p.QueryOr("sort", "", h.String), "name") // "name" when absent or empty
+order := cmp.Or(p.QueryOr("sort", "", h.String), "name")
 ```
 
 ## Translate errors into problems
