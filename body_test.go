@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +23,7 @@ import (
 
 func TestStalledBodyTimesOut(t *testing.T) {
 	r := newRouter(t, h.Config{})
-	r.Use(mw.Timeout(100 * time.Millisecond))
+	r.Use(h.Std(mw.Timeout(100 * time.Millisecond)))
 	r.Post("/items", echo(nil))
 	s := serve(t, r)
 
@@ -75,12 +76,12 @@ func (d deadlineOnly) Deadline() (time.Time, bool) { return d.at, true }
 
 func TestFullyReadBodyKeepsContextPastDeadline(t *testing.T) {
 	r := newRouter(t, h.Config{})
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			ctx := withReportedDeadline(req.Context(), time.Now().Add(100*time.Millisecond))
 			next.ServeHTTP(w, req.WithContext(ctx))
 		})
-	})
+	}))
 	r.Post("/items", func(ctx context.Context, req h.Request[item]) (h.Response[item], error) {
 		time.Sleep(300 * time.Millisecond)
 		if err := ctx.Err(); err != nil {
@@ -128,7 +129,7 @@ func TestParallelRequestsKeepTheirBodies(t *testing.T) {
 
 func TestEmptyBodyPastDeadlineLeavesConnectionUsable(t *testing.T) {
 	r := newRouter(t, h.Config{})
-	r.Use(mw.Timeout(100 * time.Millisecond))
+	r.Use(h.Std(mw.Timeout(100 * time.Millisecond)))
 	r.Post("/upload", func(ctx context.Context, req h.Request[h.RawBody]) (h.Response[h.Empty], error) {
 		if _, err := io.Copy(io.Discard, req.Body().Reader()); err != nil {
 			return h.Response[h.Empty]{}, err
@@ -162,13 +163,13 @@ func TestEmptyBodyPastDeadlineLeavesConnectionUsable(t *testing.T) {
 
 func TestReplacedBodyPastDeadlineLeavesConnectionUsable(t *testing.T) {
 	r := newRouter(t, h.Config{})
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			b, _ := io.ReadAll(req.Body)
 			req.Body = io.NopCloser(bytes.NewReader(b))
 			next.ServeHTTP(w, req)
 		})
-	}, mw.Timeout(100*time.Millisecond))
+	}), h.Std(mw.Timeout(100*time.Millisecond)))
 	r.Post("/upload", func(ctx context.Context, req h.Request[h.RawBody]) (h.Response[h.Empty], error) {
 		if _, err := io.Copy(io.Discard, req.Body().Reader()); err != nil {
 			return h.Response[h.Empty]{}, err
@@ -324,5 +325,116 @@ func TestBodyReadDeadlineFollowsTheContextWhileABodyIsRead(t *testing.T) {
 				t.Fatalf("read deadlines set %v, want %v", w.set, c.want)
 			}
 		})
+	}
+}
+
+func TestBodyLimitDoesNotTrustContentLength(t *testing.T) {
+	r := newRouter(t, h.Config{MaxBody: 3})
+	r.Post("/typed", func(_ context.Context, req h.Request[h.Empty]) (h.Response[h.Empty], error) {
+		_, err := io.Copy(io.Discard, req.HTTP().Body)
+		return h.NoContent[h.Empty](), err
+	})
+	r.Handle("POST", "/handle", func(w http.ResponseWriter, req *http.Request) error {
+		if _, err := io.Copy(io.Discard, req.Body); err != nil {
+			return err
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	})
+	handler := handlerOf(t, r)
+	for _, path := range []string{"/typed", "/handle"} {
+		for _, tc := range []struct {
+			body string
+			want int
+		}{{"", 204}, {"abc", 204}, {"abcd", 413}} {
+			req := httptest.NewRequestWithContext(t.Context(), "POST", path, http.NoBody)
+			if tc.body != "" {
+				req.Body = io.NopCloser(strings.NewReader(tc.body))
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Errorf("%s body %q got %d want %d", path, tc.body, rec.Code, tc.want)
+			}
+		}
+	}
+}
+
+func TestAbsentBodyStillUsesInputContract(t *testing.T) {
+	r := newRouter(t, h.Config{})
+	r.Post("/json", echo(nil))
+	r.Post("/raw", h.Func(func(_ context.Context, body h.RawBody) (h.Empty, error) {
+		data, err := io.ReadAll(body.Reader())
+		if len(data) != 0 {
+			t.Fatalf("raw body %q", data)
+		}
+		return h.Empty{}, err
+	}), h.Consumes("application/octet-stream"))
+	r.Post("/form", h.Func(func(_ context.Context, form h.Form) (h.Empty, error) {
+		return h.Empty{}, form.Parse(func(p *h.FormParams) {
+			if got := p.ValueOr("q", "absent", h.String); got != "absent" {
+				t.Errorf("form value %q", got)
+			}
+		})
+	}))
+	for _, tc := range []struct {
+		path, media string
+		want        int
+	}{
+		{"/json", "application/json", 400}, {"/raw", "application/octet-stream", 204},
+		{"/raw", "application/json", 415}, {"/form", "application/x-www-form-urlencoded", 204},
+	} {
+		send(t, r, call{method: "POST", target: tc.path, header: http.Header{"Content-Type": {tc.media}}}).Expect(t, tc.want)
+	}
+}
+
+func TestOuterMiddlewareCanFinishReadingBody(t *testing.T) {
+	r := newRouter(t, h.Config{})
+	r.Use(h.Std(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req)
+			data, err := io.ReadAll(req.Body)
+			if err != nil || string(data) != "abc" {
+				t.Fatalf("body %q, %v", data, err)
+			}
+		})
+	}))
+	r.Post("/", h.Func(func(context.Context, h.Empty) (h.Empty, error) { return h.Empty{}, nil }), h.Use(passThrough))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	req := httptest.NewRequestWithContext(ctx, "POST", "/", strings.NewReader("abc"))
+	w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	handlerOf(t, r).ServeHTTP(w, req)
+	if !slices.EqualFunc(w.set, []time.Time{deadline, {}}, time.Time.Equal) {
+		t.Fatalf("read deadlines %v, want %v then cleared", w.set, deadline)
+	}
+}
+
+func TestOversizedBodyClosesConnection(t *testing.T) {
+	for _, wrap := range []h.Middleware{passThrough, accessLog(t, mw.AccessLog(slog.New(slog.NewTextHandler(io.Discard, nil))).Status())} {
+		r := newRouter(t, h.Config{MaxBody: 4})
+		r.Use(wrap)
+		r.Post("/endpoint", echo(nil))
+		r.Handle("POST", "/handle", func(_ http.ResponseWriter, req *http.Request) error {
+			_, err := io.ReadAll(req.Body)
+			return err
+		})
+		s := serve(t, r)
+		for _, path := range []string{"/endpoint", "/handle"} {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.URL+path, strings.NewReader(`{"name":"too long"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := s.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusRequestEntityTooLarge || !resp.Close {
+				t.Errorf("%s: status %d, connection closed %v", path, resp.StatusCode, resp.Close)
+			}
+		}
 	}
 }

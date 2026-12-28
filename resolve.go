@@ -8,9 +8,9 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/jacoelho/h/internal/media"
+	"github.com/jacoelho/h/internal/serverfield"
 	"github.com/jacoelho/h/problem"
 )
 
@@ -159,13 +159,16 @@ func clone(p problem.Problem) problem.Problem {
 	return p
 }
 
-// classify chooses the problem for err. Refusals come first, so a carried
+// classify chooses the problem for err. Panics always produce 500. Refusals precede carried problems, so a carried
 // problem inside one, such as from a custom unmarshaler, is held to the
-// refusal's 4xx range. An error that wraps the request's ended context is
+// refusal's own status or 4xx. An error that wraps the request's ended context is
 // answered before mappers are consulted, so a catch-all mapper cannot turn
 // it into a 500; one that does not is the endpoint's to describe, and is
 // answered for the ended context only when no mapper knows it.
 func (rs *resolver) classify(req *http.Request, err error) (problem.Problem, bool, error) {
+	if _, ok := errors.AsType[*PanicError](err); ok {
+		return internalProblem(), false, err
+	}
 	if pe, ok := errors.AsType[*ParamsError](err); ok {
 		p, report := rs.refuse(err, err, pe.problem())
 		return p, false, report
@@ -208,7 +211,8 @@ func (rs *resolver) classify(req *http.Request, err error) (problem.Problem, boo
 // cause, or else the refusal mappers' answer, and reports err, the chain it
 // arrived in. For a RequestError, cause is the RequestError and what it
 // wraps, not the chain around it, such as a decoder wrapping a body read
-// failure. Either answer may have any 4xx status; otherwise fixed stands.
+// failure. Either answer may keep fixed's status or have any 4xx; otherwise
+// fixed stands.
 func (rs *resolver) refuse(err, cause error, fixed problem.Problem) (problem.Problem, error) {
 	p, ok := problem.FromError(cause)
 	var perr error
@@ -221,8 +225,8 @@ func (rs *resolver) refuse(err, cause error, fixed problem.Problem) (problem.Pro
 	if !ok {
 		return fixed, err
 	}
-	if p.Status < 400 || p.Status > 499 {
-		return fixed, errors.Join(err, fmt.Errorf("%w: status %d for a refused request; want 4xx", ErrInvalidProblem, p.Status))
+	if p.Status != fixed.Status && (p.Status < 400 || p.Status > 499) {
+		return fixed, errors.Join(err, fmt.Errorf("%w: status %d for a refused request; want 4xx or %d", ErrInvalidProblem, p.Status, fixed.Status))
 	}
 	if verr := p.Validate(); verr != nil {
 		return fixed, errors.Join(err, fmt.Errorf("%w: %w", ErrInvalidProblem, verr))
@@ -248,15 +252,33 @@ func internalProblem() problem.Problem {
 	return problem.Problem{Status: http.StatusInternalServerError}
 }
 
-// fail answers err as a problem. The response must not have started.
-func (rs *resolver) fail(w http.ResponseWriter, req *http.Request, err error) {
-	p, canceled, report := rs.resolve(req, err)
-	rs.observe(req, report, p)
-	rs.write(w, req, p, canceled)
+// An observer failure must cross every nested middleware recovery boundary
+// without calling the failing observer again.
+type observerPanic struct{ value any }
+
+func propagateObserverPanic(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() {
+			v := recover()
+			if v == nil {
+				return
+			}
+			if p, ok := v.(observerPanic); ok {
+				v = p.value
+			}
+			panic(v)
+		}()
+		next.ServeHTTP(w, req)
+	})
 }
 
 func (rs *resolver) observe(req *http.Request, err error, p problem.Problem) {
 	if rs.onError != nil {
+		defer func() {
+			if v := recover(); v != nil {
+				panic(observerPanic{v})
+			}
+		}()
 		rs.onError(Failure{Request: req, Err: err, Problem: clone(p)})
 	}
 }
@@ -265,20 +287,17 @@ func (rs *resolver) observe(req *http.Request, err error, p problem.Problem) {
 // since nothing more would reach a client that went away. A body that fails
 // to write is a response that failed after it started: it is reported and
 // the connection is aborted.
-func (rs *resolver) write(w http.ResponseWriter, req *http.Request, p problem.Problem, canceled bool) {
-	tw, ok := w.(*trackingWriter)
-	if !ok {
-		tw = &trackingWriter{ResponseWriter: w}
-		tw.inherit()
-	}
+func (rs *resolver) write(tw *trackingWriter, req *http.Request, p problem.Problem, canceled bool) {
 	h := tw.Header()
 	h.Del("Content-Length")
-	for i, k := range representationFields {
-		if tw.inherited&(1<<i) == 0 {
-			h.Del(k)
-		}
+	for _, k := range representationFields {
+		h.Del(k)
+	}
+	for _, f := range tw.inherited {
+		h[f.name] = f.values
 	}
 	if canceled {
+		h.Del("Content-Type")
 		tw.WriteHeader(p.Status)
 		return
 	}
@@ -302,17 +321,17 @@ func (rs *resolver) write(w http.ResponseWriter, req *http.Request, p problem.Pr
 		k = http.CanonicalHeaderKey(k)
 		if k == "Vary" {
 			for _, v := range vs {
-				addVary(h, v)
+				serverfield.AddVary(h, v)
 			}
 			continue
 		}
 		h[k] = slices.Clone(vs)
 	}
 	h.Set("Content-Type", f.MediaType())
-	addVary(h, "Accept")
+	serverfield.AddVary(h, "Accept")
 	tw.WriteHeader(p.Status)
 	if _, err := tw.Write(buf.Bytes()); err != nil {
-		abort(req, rs, err, tw.connectionLost(req, err))
+		tw.abort(req, err)
 	}
 }
 
@@ -320,26 +339,8 @@ func (rs *resolver) write(w http.ResponseWriter, req *http.Request, p problem.Pr
 // body a route meant to send, so the fields the route set would describe
 // the wrong one. Fields set before the route was entered are kept: they
 // come from middleware that also handles the problem's body, which is why
-// http.Error keeps Content-Encoding (go.dev/issue/66343). At most eight,
-// to fit trackingWriter.inherited.
+// http.Error keeps Content-Encoding (go.dev/issue/66343).
 var representationFields = []string{"Content-Encoding", "Content-Range", "Content-Disposition", "ETag", "Last-Modified", "Cache-Control"}
-
-// addVary adds each field name in value to the Vary field unless present.
-func addVary(h http.Header, value string) {
-	present := map[string]bool{}
-	for _, v := range h.Values("Vary") {
-		for f := range strings.SplitSeq(v, ",") {
-			present[strings.ToLower(strings.TrimSpace(f))] = true
-		}
-	}
-	for f := range strings.SplitSeq(value, ",") {
-		f = strings.TrimSpace(f)
-		if f != "" && !present[strings.ToLower(f)] {
-			h.Add("Vary", f)
-			present[strings.ToLower(f)] = true
-		}
-	}
-}
 
 // writeFormat runs a format, turning its panic into an error so the
 // problem can still be written as text.

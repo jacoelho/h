@@ -132,11 +132,11 @@ func TestMultipartTempFilesRemoved(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
 	r := newRouter(t, h.Config{MaxMemory: 1, MaxBody: 1 << 20})
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			next.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), markerKey{}, 1)))
 		})
-	})
+	}))
 	var during int
 	r.Post("/upload", func(_ context.Context, req h.Request[h.Form]) (h.Response[h.Empty], error) {
 		entries, _ := os.ReadDir(dir)

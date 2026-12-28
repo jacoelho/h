@@ -51,7 +51,7 @@ func TestCrossOriginRefusalUsesTheRoutesMappers(t *testing.T) {
 
 func TestServerReadTimeoutBoundsBodyPastContextDeadline(t *testing.T) {
 	r := newRouter(t, h.Config{})
-	r.Use(mw.Timeout(3 * time.Second))
+	r.Use(h.Std(mw.Timeout(3 * time.Second)))
 	r.Post("/raw", func(_ context.Context, req h.Request[h.RawBody]) (h.Response[h.Empty], error) {
 		_, err := io.ReadAll(req.Body().Reader())
 		return h.NoContent[h.Empty](), err
@@ -81,9 +81,9 @@ type noFlushWriter struct{ http.ResponseWriter }
 
 func TestNDJSONThroughNonFlushingMiddlewareIsDelivered(t *testing.T) {
 	r := newRouter(t, h.Config{Codecs: ndjsonCodecs(t)})
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { next.ServeHTTP(noFlushWriter{w}, req) })
-	})
+	}))
 	r.Get("/items", func(context.Context, h.Request[h.Empty]) (h.Response[h.Seq[item]], error) {
 		return h.OK(h.Items(func(yield func(item, error) bool) {
 			_ = yield(item{"a"}, nil) && yield(item{"b"}, nil)
@@ -229,13 +229,13 @@ func TestPanickingFormEndpointLeavesNoTempFiles(t *testing.T) {
 
 func TestProblemKeepsFieldsSetOutsideTheRoute(t *testing.T) {
 	r := newRouter(t, h.Config{})
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			w.Header().Set("Content-Encoding", "identity")
 			w.Header().Set("Cache-Control", "no-store")
 			next.ServeHTTP(w, req)
 		})
-	})
+	}))
 	r.Get("/x", failing(errors.New("boom")))
 	resp := htest.New(t, r).Do("GET", "/x", nil).Expect(t, http.StatusInternalServerError)
 	if resp.Header().Get("Content-Encoding") != "identity" || resp.Header().Get("Cache-Control") != "no-store" {
@@ -567,7 +567,7 @@ func TestAnnotateReachesEveryProblem(t *testing.T) {
 			return f.Problem.With("request_id", id)
 		},
 	})
-	r.Use(mw.RequestID("X-Request-Id"))
+	r.Use(h.Std(mw.RequestID("X-Request-Id")))
 	r.Get("/fails", failing(errors.New("boom")))
 	r.Get("/panics", func(context.Context, h.Request[h.Empty]) (h.Response[item], error) { panic("broke") })
 	r.Post("/items", echo(nil))

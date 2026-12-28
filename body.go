@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/jacoelho/h/internal/httpresponse"
 )
 
-// bodyReader is the request body every route reads through. It bounds the
+// bodyReader wraps request bodies other than http.NoBody. It bounds the
 // size, sets the connection's read deadline from the request context's
 // deadline before the first read, and reports failures as *RequestError so
 // they are told apart from errors an endpoint produces itself.
@@ -34,14 +36,24 @@ type bodyReader struct {
 	deadlineTried bool
 }
 
-func newBodyReader(w http.ResponseWriter, req *http.Request, limit int64) *bodyReader {
-	b := &bodyReader{}
-	b.init(w, req, limit)
-	return b
+// Allocate the reader alongside its request state only when there is a
+// stream. Neither ContentLength nor the endpoint type proves a body absent.
+func requestStorage[T any](req *http.Request) (*T, *bodyReader) {
+	if req.Body == http.NoBody {
+		return new(T), nil
+	}
+	x := new(struct {
+		state T
+		body  bodyReader
+	})
+	return &x.state, &x.body
 }
 
-func (b *bodyReader) init(w http.ResponseWriter, req *http.Request, limit int64) {
-	*b = bodyReader{r: http.MaxBytesReader(w, req.Body, limit), w: w}
+func (b *bodyReader) bind(w http.ResponseWriter, req *http.Request, limit int64) {
+	// MaxBytesReader closes the connection of an oversized body only when given
+	// net/http's own writer.
+	*b = bodyReader{r: http.MaxBytesReader(httpresponse.Innermost(w), req.Body, limit), w: w}
+	req.Body = b
 	if req.ContentLength != 0 && !serverBoundsReads(req) {
 		if d, ok := req.Context().Deadline(); ok && time.Until(d) > 0 {
 			b.deadline = d

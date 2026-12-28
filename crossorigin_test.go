@@ -83,13 +83,13 @@ func TestInsecureAllowCrossOriginIsPerRoute(t *testing.T) {
 func TestRootMiddlewareRecordsRefusal(t *testing.T) {
 	r := newRouter(t, h.Config{})
 	var status int
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			sw := &statusWriter{ResponseWriter: w}
 			next.ServeHTTP(sw, req)
 			status = sw.status
 		})
-	})
+	}))
 	var called int
 	r.Post("/x", created(&called))
 	send(t, r, call{method: "POST", target: "/x", header: http.Header{"Sec-Fetch-Site": {"cross-site"}}})
@@ -203,7 +203,7 @@ func TestCORSActualRequests(t *testing.T) {
 func TestCORSIsOutsideRootMiddleware(t *testing.T) {
 	var called int
 	r := newRouter(t, h.Config{TrustedOrigins: []string{"https://app.example"}})
-	r.Use(requireAuth)
+	r.Use(h.Std(requireAuth))
 	r.Post("/items", created(&called))
 
 	w := send(t, r, call{method: "OPTIONS", target: "http://api.example/items", header: http.Header{

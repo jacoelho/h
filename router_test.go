@@ -125,17 +125,17 @@ func TestRootMiddlewareSeesEverything(t *testing.T) {
 		pattern string
 	}
 	var got []seen
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			rw := &statusWriter{ResponseWriter: w}
 			next.ServeHTTP(rw, req)
 			got = append(got, seen{rw.status, req.Pattern})
 		})
-	}, func(next http.Handler) http.Handler {
+	}), h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			next.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), markerKey{}, 1)))
 		})
-	})
+	}))
 	r.Get("/items/{id}", respond(h.OK(item{"a"})))
 	send(t, r, call{method: "GET", target: "/items/1"})
 	send(t, r, call{method: "GET", target: "/nope"})
@@ -219,6 +219,13 @@ func TestSetupErrors(t *testing.T) {
 		}, "conflicts"},
 		{"nil endpoint", func(r *h.Router) { r.Get("/x", h.Endpoint[h.Empty, item](nil)) }, "nil endpoint"},
 		{"nil middleware", func(r *h.Router) { r.Use(nil) }, "nil middleware"},
+		{"nil root middleware result", func(r *h.Router) {
+			r.Use(func(http.Handler) func(http.ResponseWriter, *http.Request) error { return nil })
+		}, "nil handler"},
+		{"nil route middleware result", func(r *h.Router) {
+			r.Get("/x", respond(h.OK(item{"a"})), h.Use(h.Std(func(http.Handler) http.Handler { return nil })))
+		}, "nil handler"},
+		{"nil standard middleware", func(r *h.Router) { r.Use(h.Std(nil)) }, "nil middleware"},
 		{"invalid mapper", func(r *h.Router) {
 			r.Get("/x", respond(h.OK(item{"a"})), h.Errors(problem.Is(ErrOrderNotFound, problem.Problem{Status: 200})))
 		}, `GET "/x": Errors: problem: invalid problem: status 200`},
@@ -481,12 +488,12 @@ func TestHandleErrorAfterEarlyHintsIsAProblem(t *testing.T) {
 func TestOneRootMiddlewareSeesThePatternOfRoutesOnly(t *testing.T) {
 	r := newRouter(t, h.Config{})
 	var patterns []string
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			patterns = append(patterns, req.Pattern)
 			next.ServeHTTP(w, req)
 		})
-	})
+	}))
 	r.Get("/items/{id}", respond(h.OK(item{"a"})))
 	send(t, r, call{method: "GET", target: "/items/1"}).Expect(t, http.StatusOK)
 	send(t, r, call{method: "GET", target: "/items//1"}).Expect(t, http.StatusTemporaryRedirect)

@@ -107,7 +107,7 @@ func applyHeader(h http.Header, fields []headerField) {
 	var set map[string]bool
 	for _, f := range fields {
 		if f.key == "Vary" {
-			addVary(h, f.value)
+			serverfield.AddVary(h, f.value)
 			continue
 		}
 		if !set[f.key] {

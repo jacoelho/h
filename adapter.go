@@ -7,6 +7,7 @@ import (
 	"reflect"
 
 	"github.com/jacoelho/h/codec"
+	"github.com/jacoelho/h/internal/serverfield"
 	"github.com/jacoelho/h/problem"
 )
 
@@ -136,20 +137,17 @@ type adapter[In, Out any] struct {
 	duplex   bool // the endpoint reads the body while the response is written
 }
 
-// exchange is the state of one request through an endpoint, allocated once
-// per request: the writer, the request's parsed values, the body reader and
-// the response writers all live in it.
+// exchange holds the parsed request values and response writers for one call.
 type exchange struct {
-	body  bodyReader
 	st    requestState
 	spill spillWriter
 	// cleanup removes multipart temporary files. It is set as soon as the
 	// form is parsed, so it runs even when the endpoint panics.
 	cleanup     func() error
-	tw          trackingWriter
 	stream      StreamWriter
 	contentType string
 	header      []headerField
+	tw          trackingWriter
 	status      int
 }
 
@@ -179,13 +177,13 @@ type call[In any] struct {
 
 func (a *adapter[In, Out]) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	rs := a.res.resolver
-	c := &call[In]{}
+	c, body := requestStorage[call[In]](req)
 	x := &c.exchange
-	x.tw.ResponseWriter = w
+	x.tw.begin(w, rs)
 	x.st = requestState{req: req, base: a.base}
-	x.tw.inherit()
-	x.body.init(&x.tw, req, a.res.maxBody)
-	req.Body = &x.body
+	if body != nil {
+		body.bind(&x.tw, req, a.res.maxBody)
+	}
 	defer func() {
 		if x.cleanup == nil {
 			return
@@ -194,9 +192,7 @@ func (a *adapter[In, Out]) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			rs.observe(req, fmt.Errorf("%w: %w", errMultipartCleanup, err), problem.Problem{})
 		}
 	}()
-	if err := contain(func() error { return a.serve(c, req) }); err != nil {
-		x.tw.answer(req, rs, err)
-	}
+	x.tw.run(req, func() error { return a.serve(c, req) })
 }
 
 // serve runs the request through the endpoint and writes the response,
@@ -262,7 +258,7 @@ func (a *adapter[In, Out]) readInput(c *call[In], req *http.Request) error {
 		if !a.route.Consumes(match) {
 			return &RequestError{Status: http.StatusUnsupportedMediaType, Err: ErrUnsupportedMediaType}
 		}
-		f, cleanup, err := parseForm(&x.st, &x.body, a.res.maxMemory)
+		f, cleanup, err := parseForm(&x.st, req.Body, a.res.maxMemory)
 		x.cleanup = cleanup
 		if err != nil {
 			return err
@@ -273,14 +269,14 @@ func (a *adapter[In, Out]) readInput(c *call[In], req *http.Request) error {
 		if !a.route.Consumes(match) {
 			return &RequestError{Status: http.StatusUnsupportedMediaType, Err: ErrUnsupportedMediaType}
 		}
-		c.in = a.fromRaw(RawBody{contentType: ct, r: &x.body})
+		c.in = a.fromRaw(RawBody{contentType: ct, r: req.Body})
 		return nil
 	default:
 		dec, err := a.route.Decoder(match)
 		if err != nil {
 			return &RequestError{Status: http.StatusUnsupportedMediaType, Err: err}
 		}
-		if err := dec.Decode(&x.body, &c.in); err != nil {
+		if err := dec.Decode(req.Body, &c.in); err != nil {
 			return decodeFault(err)
 		}
 		return nil
@@ -303,7 +299,7 @@ func (a *adapter[In, Out]) writeUnencoded(x *exchange, resp Response[Out]) error
 	if err != nil {
 		return err
 	}
-	if !x.tw.wrote {
+	if !x.tw.Started {
 		x.start()
 	}
 	return nil
@@ -312,7 +308,7 @@ func (a *adapter[In, Out]) writeUnencoded(x *exchange, resp Response[Out]) error
 // writeEncoded writes a response whose body enc writes as contentType.
 func (a *adapter[In, Out]) writeEncoded(x *exchange, resp Response[Out], enc codec.Encoder, contentType string) error {
 	if a.route.Choices() > 1 {
-		addVary(x.tw.Header(), "Accept")
+		serverfield.AddVary(x.tw.Header(), "Accept")
 	}
 	if resp.bodiless {
 		x.start()

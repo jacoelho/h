@@ -357,9 +357,48 @@ func ExampleRouter_Use() {
 	r, _ := h.New(h.Config{})
 	logger := slog.New(slog.DiscardHandler)
 	// README begin middleware
-	r.Use(mw.RequestID("X-Request-Id"), mw.AccessLog(logger, slog.LevelInfo), mw.Timeout(10*time.Second))
+	access, err := mw.AccessLog(logger).Status().Bytes().Duration().Abnormal().Build()
+	if err != nil {
+		log.Fatal(err)
+	}
+	r.Use(h.Std(access), h.Std(mw.Timeout(10*time.Second)))
 	// README end
 	_ = mustHandler(r)
+	// Output:
+}
+
+var ErrNoToken = errors.New("no token")
+
+// README begin middleware-error
+func RequireToken(next http.Handler) func(http.ResponseWriter, *http.Request) error {
+	return func(w http.ResponseWriter, req *http.Request) error {
+		if req.Header.Get("Authorization") == "" {
+			return ErrNoToken
+		}
+		next.ServeHTTP(w, req)
+		return nil
+	}
+}
+
+// README end
+
+func ExampleMiddleware() {
+	r, _ := h.New(h.Config{Errors: problem.Is(ErrNoToken, problem.Problem{Status: http.StatusUnauthorized})})
+	r.Use(RequireToken)
+	fmt.Println(fetch(mustHandler(r), "/orders").Body.String())
+	// Output: {"type":"about:blank","title":"Unauthorized","status":401}
+}
+
+func ExampleRouter_Group_limit() {
+	r, _ := h.New(h.Config{})
+	// README begin limit
+	limit, err := mw.Limit(32)
+	if err != nil {
+		log.Fatal(err)
+	}
+	reports := r.Group("/reports", h.Use(limit))
+	// README end
+	_ = mustHandler(reports)
 	// Output:
 }
 
@@ -375,7 +414,7 @@ func ExampleConfig_annotate() {
 		// README end
 	}
 	r, _ := h.New(cfg)
-	r.Use(mw.RequestID("X-Request-Id"))
+	r.Use(h.Std(mw.RequestID("X-Request-Id")))
 	r.Fallback()
 	fmt.Println(fetch(mustHandler(r), "/missing", "X-Request-Id", "req-1").Body.String())
 	// Output: {"type":"about:blank","title":"Not Found","status":404,"request_id":"req-1"}

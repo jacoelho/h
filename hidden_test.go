@@ -72,7 +72,7 @@ func TestHiddenReportsFailuresTheProblemDoesNotShow(t *testing.T) {
 		cancelRequest(ctx)
 		panic("boom")
 	}))
-	r.Get("/seq-deadline", bigItems(func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }), h.Use(mw.Timeout(10*time.Millisecond)))
+	r.Get("/seq-deadline", bigItems(func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }), h.Use(h.Std(mw.Timeout(10*time.Millisecond))))
 	r.Get("/client-cancelled", func(ctx context.Context, _ h.Request[h.Empty]) (h.Response[item], error) {
 		cancelRequest(ctx)
 		return h.Response[item]{}, ctx.Err()
@@ -117,9 +117,9 @@ func (failingConn) Write([]byte) (int, error) { return 0, errors.New("client dis
 func TestHiddenIsFalseWhenTheConnectionCannotCarryTheResponse(t *testing.T) {
 	var log htest.Errors
 	r := newRouter(t, h.Config{OnError: log.OnError, SpillAt: 16})
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { next.ServeHTTP(failingConn{w}, req) })
-	})
+	}))
 	r.Get("/stream", bigStream(func(context.Context) error { return nil }))
 	r.Get("/seq", bigItems(func(context.Context) error { return errEndpoint }))
 	r.Handle("GET", "/handle", func(w http.ResponseWriter, _ *http.Request) error {
@@ -190,13 +190,13 @@ func TestHiddenTellsAResponseTheServerCutFromOneTheClientLeft(t *testing.T) {
 	} {
 		var log htest.Errors
 		r := newRouter(t, h.Config{OnError: log.OnError, SpillAt: 16})
-		r.Use(func(next http.Handler) http.Handler {
+		r.Use(h.Std(func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				ctx, cancel := context.WithCancel(req.Context())
 				defer cancel()
 				next.ServeHTTP(cutConn{w, cancel, tc.on, tc.err}, req.WithContext(ctx))
 			})
-		})
+		}))
 		r.Get("/stream", func(ctx context.Context, _ h.Request[h.Empty]) (h.Response[h.Stream], error) {
 			return h.OK(h.NewStream("text/plain", func(w *h.StreamWriter) error {
 				if _, err := w.Write([]byte(strings.Repeat("x", 64))); err != nil {
@@ -307,9 +307,9 @@ func streamFailure(t *testing.T, wrap func(http.ResponseWriter) http.ResponseWri
 	t.Helper()
 	var log htest.Errors
 	r := newRouter(t, h.Config{OnError: log.OnError})
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { next.ServeHTTP(wrap(w), req) })
-	})
+	}))
 	r.Get("/stream", func(context.Context, h.Request[h.Empty]) (h.Response[h.Stream], error) {
 		return h.OK(h.NewStream("text/plain", write)), nil
 	})
@@ -361,9 +361,9 @@ func (failingFlush) FlushError() error { return errors.New("client disconnected"
 func TestAFailedFlushOfABufferedResponseEndsIt(t *testing.T) {
 	var log htest.Errors
 	r := newRouter(t, h.Config{OnError: log.OnError, Codecs: ndjsonCodecs(t)})
-	r.Use(func(next http.Handler) http.Handler {
+	r.Use(h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { next.ServeHTTP(failingFlush{w}, req) })
-	})
+	}))
 	r.Get("/items", func(context.Context, h.Request[h.Empty]) (h.Response[h.Seq[item]], error) {
 		return h.OK(h.Items(func(yield func(item, error) bool) {
 			_ = yield(item{"a"}, nil) && yield(item{"b"}, nil)
@@ -389,9 +389,9 @@ func TestAProblemBodyThatFailsToWriteIsReportedAndAborted(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var log htest.Errors
 			r := newRouter(t, h.Config{OnError: log.OnError})
-			r.Use(func(next http.Handler) http.Handler {
+			r.Use(h.Std(func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { next.ServeHTTP(tc.conn(w), req) })
-			})
+			}))
 			r.Get("/x", failing(errEndpoint))
 			if !htest.New(t, r).Do("GET", "/x", nil).Aborted {
 				t.Fatal("response not aborted")

@@ -21,11 +21,12 @@ var (
 	ErrInvalidResponse = errors.New("h: invalid response")
 	// ErrInvalidProblem reports a problem the router discarded: a mapper,
 	// Annotate or problem.Error answer that is invalid, a RequestErrors
-	// answer or a problem.Error inside a refusal outside 4xx, an Annotate answer that changes the status, or a
+	// answer or a problem.Error inside a refusal that is neither 4xx nor the
+	// refusal's own status, an Annotate answer that changes the status, or a
 	// RequestError with a status outside 400 to 599.
 	ErrInvalidProblem = errors.New("h: invalid problem")
-	// ErrPanic reports an endpoint that panicked; see PanicError.
-	ErrPanic = errors.New("h: endpoint panicked")
+	// ErrPanic reports a panic while serving a request; see PanicError.
+	ErrPanic = errors.New("h: panic serving request")
 	// ErrCrossOrigin reports an unsafe cross-origin browser request refused
 	// by cross-site request forgery protection (403).
 	ErrCrossOrigin = errors.New("h: cross-origin request refused")
@@ -53,10 +54,11 @@ var (
 // type the route does not read (415), an Accept field it cannot satisfy
 // (406), a refused cross-origin request (403, ErrCrossOrigin), or, with
 // Fallback, a path no route matches (404, ErrNoRoute) or a method it does
-// not serve (405, ErrMethodNotAllowed). The router returns it from the boundaries it owns, such as the body
+// not serve (405, ErrMethodNotAllowed). Middleware refuses with a fixed status
+// by returning one. The router returns it from the boundaries it owns, such as the body
 // reader, so an error the endpoint produces itself is never mistaken for
-// one. RequestErrors mappers describe it and may choose another 4xx
-// status; they are offered the RequestError and what it wraps, while errors
+// one. RequestErrors mappers describe it, keeping its status or choosing a
+// 4xx; they are offered the RequestError and what it wraps, while errors
 // wrapped around it, by a decoder or an endpoint, are reported to OnError
 // but not matched. Errors mappers are never offered it.
 //
@@ -77,14 +79,14 @@ func (e *RequestError) Error() string {
 // Unwrap returns the cause.
 func (e *RequestError) Unwrap() error { return e.Err }
 
-// PanicError is an endpoint panic, reported to OnError. It matches ErrPanic.
+// PanicError is a recovered panic, reported to OnError. It matches ErrPanic.
 type PanicError struct {
 	Value any
 	Stack []byte
 }
 
 // Error describes the panic value.
-func (e *PanicError) Error() string { return fmt.Sprintf("h: endpoint panicked: %v", e.Value) }
+func (e *PanicError) Error() string { return fmt.Sprintf("h: panic serving request: %v", e.Value) }
 
 // Unwrap returns ErrPanic, so errors.Is(err, ErrPanic) matches.
 func (e *PanicError) Unwrap() error { return ErrPanic }

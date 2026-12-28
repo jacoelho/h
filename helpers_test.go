@@ -76,12 +76,12 @@ func wantJSON(t *testing.T, got []byte, want string) {
 type markerKey struct{}
 
 func addHeader(key, value string) h.Middleware {
-	return func(next http.Handler) http.Handler {
+	return h.Std(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			w.Header().Add(key, value)
 			next.ServeHTTP(w, req)
 		})
-	}
+	})
 }
 
 func wantSetupError(t *testing.T, r *h.Router, contains string) {
