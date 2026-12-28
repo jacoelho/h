@@ -297,6 +297,10 @@ func (rs *resolver) write(tw *trackingWriter, req *http.Request, p problem.Probl
 	for _, f := range tw.inherited {
 		h[f.name] = f.values
 	}
+	// Validators name a version of the resource, not of the problem. A cache
+	// that stored them with the problem could revalidate it with a 304.
+	h.Del("ETag")
+	h.Del("Last-Modified")
 	if canceled {
 		h.Del("Content-Type")
 		tw.WriteHeader(p.Status)
@@ -341,7 +345,7 @@ func (rs *resolver) write(tw *trackingWriter, req *http.Request, p problem.Probl
 // the wrong one. Fields set before the route was entered are kept: they
 // come from middleware that also handles the problem's body, which is why
 // http.Error keeps Content-Encoding (go.dev/issue/66343).
-var representationFields = []string{"Content-Encoding", "Content-Range", "Content-Disposition", "ETag", "Last-Modified", "Cache-Control"}
+var representationFields = []string{"Content-Encoding", "Content-Range", "Content-Disposition", "Cache-Control"}
 
 // writeFormat runs a format, turning its panic into an error so the
 // problem can still be written as text.

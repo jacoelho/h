@@ -243,6 +243,41 @@ func TestProblemKeepsFieldsSetOutsideTheRoute(t *testing.T) {
 	}
 }
 
+func TestProblemDropsValidatorsSetOutsideTheRoute(t *testing.T) {
+	for _, tc := range []struct{ field, value, condition string }{
+		{"ETag", `"v1"`, "If-None-Match"},
+		{"Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT", "If-Modified-Since"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			files := fstest.MapFS{}
+			r := newRouter(t, h.Config{})
+			r.Use(addHeader(tc.field, tc.value))
+			r.Static("/", files)
+			missing := send(t, r, call{method: "GET", target: "/a.txt"}).Expect(t, http.StatusNotFound)
+			if got := missing.Header().Values(tc.field); len(got) != 0 {
+				t.Errorf("problem carries %s %q", tc.field, got)
+			}
+
+			files["a.txt"] = &fstest.MapFile{Data: []byte("ok"), ModTime: time.Date(2006, 1, 2, 15, 4, 5, 0, time.UTC)}
+			found := send(t, r, call{method: "GET", target: "/a.txt"}).Expect(t, http.StatusOK)
+			if got := found.Header().Get(tc.field); got != tc.value {
+				t.Errorf("file has %s %q, want %q", tc.field, got, tc.value)
+			}
+			send(t, r, call{method: "GET", target: "/a.txt", header: http.Header{tc.condition: {tc.value}}}).Expect(t, http.StatusNotModified)
+		})
+	}
+}
+
+func TestProblemSendsValidatorsFromItsOwnHeader(t *testing.T) {
+	r := newRouter(t, h.Config{})
+	r.Use(addHeader("ETag", `"file"`))
+	r.Get("/x", failing(problem.Error(problem.Problem{Status: http.StatusNotFound, Header: http.Header{"Etag": {`"problem"`}}})))
+	resp := send(t, r, call{method: "GET", target: "/x"}).Expect(t, http.StatusNotFound)
+	if got := resp.Header().Values("ETag"); len(got) != 1 || got[0] != `"problem"` {
+		t.Fatalf("ETag = %q, want the problem's own", got)
+	}
+}
+
 func TestAStreamKeepsItsStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

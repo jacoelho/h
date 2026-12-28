@@ -371,7 +371,7 @@ Directory URLs end in a slash and serve `index.html`. A direct request for the i
 
 Files from `embed.FS` have no modification time, so their responses carry no `Last-Modified`. Set an `ETag` in middleware if clients should revalidate them without downloading them again.
 
-`Cache-Control` and `Last-Modified` fields that middleware sets before calling the next handler also go out with 404 and other problems. Do not set a long `Cache-Control` lifetime for paths that may be missing, because caches can then keep the 404.
+A `Cache-Control` field that middleware sets before calling the next handler also goes out with 404 and other problems. Do not set a long `Cache-Control` lifetime for paths that may be missing, because caches can then keep the 404.
 
 `Static` at `/` cannot be combined with `Fallback` on a group below it, because their patterns conflict and `Handler` returns a setup error. Serve the files under their own prefix instead. When a group has both `Static` at `/` and `Fallback`, the group's prefix without a final slash gets the fallback's 404. Without `Fallback`, it redirects to the directory.
 
@@ -500,7 +500,11 @@ Middleware only returns its own errors. A failure inside `next` is answered befo
 
 If the response has started, the router reports the error and aborts the response with `http.ErrAbortHandler`.
 
-A problem drops these fields when the failing middleware set them itself: `Cache-Control`, `ETag`, `Last-Modified`, `Content-Encoding`, `Content-Range` and `Content-Disposition`. It keeps the middleware's other fields. To send `Cache-Control` with the problem, set it in the problem's `Header`.
+A problem drops these fields when the failing middleware set them itself: `Cache-Control`, `Content-Encoding`, `Content-Range` and `Content-Disposition`. It keeps the middleware's other fields, except `ETag` and `Last-Modified`.
+
+A problem also drops an `ETag` or `Last-Modified` that outer middleware set with `Header().Set` or `Header().Add`. They identify a version of the resource, so a cache could keep serving the problem after the resource is available. The router cannot drop them when middleware in between gives the route a separate header map, as `http.TimeoutHandler` does. Set them inside such middleware.
+
+To send `Cache-Control`, `ETag` or `Last-Modified` with the problem, set them in the problem's `Header`.
 
 ### Limit bodies that middleware reads
 
