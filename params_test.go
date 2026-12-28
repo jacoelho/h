@@ -88,6 +88,20 @@ func TestOptionalHeaders(t *testing.T) {
 	}
 }
 
+func TestOptionalReadsOnlyAnEmptyValueAsNil(t *testing.T) {
+	parse := h.Optional(h.Int64)
+	if n, err := parse(""); n != nil || err != nil {
+		t.Errorf("empty = %v, %v, want nil, nil", n, err)
+	}
+	if n, err := parse("0"); err != nil || n == nil || *n != 0 {
+		t.Errorf("zero = %v, %v, want a pointer to 0", n, err)
+	}
+	n, err := parse("x")
+	if _, ok := errors.AsType[*strconv.NumError](err); !ok || n != nil {
+		t.Errorf("malformed = %v, %v, want nil and the parser's error", n, err)
+	}
+}
+
 func TestMissingPathAndMalformedQueryReportedOnceEach(t *testing.T) {
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/?bad=%zz&tag=a", http.NoBody)
 	err := h.NewRequest(req, h.Empty{}).Parse(func(p *h.Params) {
