@@ -154,40 +154,27 @@ orders.Get("/", func(ctx context.Context, req h.Request[h.Empty]) (h.Response[[]
 
 The router answers that error with a 400 problem that lists each value under `invalid_params`. A path value that fails is answered with 404 instead, because the path then names no resource.
 
-A parser is any `func(string) (T, error)`. The package provides `h.String`, `h.Int64`, `h.Time(layout)` and `h.OneOf(values...)`.
+A parser is any `func(string) (T, error)`. The package provides `h.String`, `h.Int64`, `h.Time(layout)` and `h.OneOf(values...)`. `h.Optional(parse)` wraps any parser, as the next section describes.
 
 ### Read an empty value as absent
 
 An empty value, as in `?after=`, is present and is passed to the parser. The parser decides what it means. An HTML form submitted with GET sends its blank fields this way.
 
-To read an empty value as absent, wrap the parser:
-
-<!-- example: optional -->
-
-```go
-func optional[T any](parse func(string) (T, error)) func(string) (*T, error) {
-	return func(s string) (*T, error) {
-		if s == "" {
-			return nil, nil
-		}
-		v, err := parse(s)
-		if err != nil {
-			return nil, err
-		}
-		return &v, nil
-	}
-}
-```
-
-Use the wrapper with `QueryOr`, `HeaderOr` or `ValueOr` and a nil default:
+To read an empty value as absent, wrap the parser with `h.Optional`. Use it with `QueryOr`, `HeaderOr` or `ValueOr` and a nil default:
 
 <!-- example: optional-use -->
 
 ```go
-after := p.QueryOr("after", nil, optional(h.Time(time.RFC3339))) // nil when absent or empty
+after := p.QueryOr("after", nil, h.Optional(h.Time(time.RFC3339))) // nil when absent or empty
 ```
 
-The other two methods do not fit. With `Query`, a required value that is empty would pass as nil. With `QueryOpt`, an empty value would be reported as present.
+The result is a pointer, so nil differs from a value such as `0`. A non-nil default applies only when the value is absent.
+
+The other methods still treat an empty value as present:
+
+- `Query`, `Header` and `Value` accept an empty required value as nil.
+- `QueryOpt`, `HeaderOpt` and `ValueOpt` report it as present.
+- `QueryAll` and `Values` return a nil element for it.
 
 ## Translate errors into problems
 

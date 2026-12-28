@@ -198,6 +198,27 @@ func Time(layout string) func(string) (time.Time, error) {
 	return func(s string) (time.Time, error) { return time.Parse(layout, s) }
 }
 
+// Optional returns a parser that reads an empty value as nil and passes any
+// other value to parse. With QueryOr, HeaderOr or ValueOr and a nil default,
+// the result is nil when the value is absent or empty. A non-nil default
+// applies only when the value is absent.
+//
+// The other accessors still treat an empty value as present: Query, Header
+// and Value accept it, QueryOpt, HeaderOpt and ValueOpt report it as found,
+// and QueryAll and Values return a nil element for it.
+func Optional[T any](parse func(string) (T, error)) func(string) (*T, error) {
+	return func(s string) (*T, error) {
+		if s == "" {
+			return nil, nil
+		}
+		v, err := parse(s)
+		if err != nil {
+			return nil, err
+		}
+		return &v, nil
+	}
+}
+
 // OneOf returns a parser accepting exactly one of allowed.
 func OneOf[T ~string](allowed ...T) func(string) (T, error) {
 	return func(s string) (T, error) {

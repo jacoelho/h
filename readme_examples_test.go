@@ -53,22 +53,6 @@ func (s *OrderService) All(ctx context.Context) iter.Seq2[Order, error] {
 	}
 }
 
-// README begin optional
-func optional[T any](parse func(string) (T, error)) func(string) (*T, error) {
-	return func(s string) (*T, error) {
-		if s == "" {
-			return nil, nil
-		}
-		v, err := parse(s)
-		if err != nil {
-			return nil, err
-		}
-		return &v, nil
-	}
-}
-
-// README end
-
 // README begin refusal-problems
 var RefusalProblems = problem.Map(
 	problem.As(func(e *codec.DecodeError) problem.Problem {
@@ -192,11 +176,11 @@ func ExampleRequest_Parse() {
 	// query limit invalid
 }
 
-func ExampleParams_QueryOr() {
+func ExampleOptional() {
 	r, _ := h.New(h.Config{})
 	r.Get("/orders", h.Bind(func(p *h.Params, _ h.Empty) *time.Time {
 		// README begin optional-use
-		after := p.QueryOr("after", nil, optional(h.Time(time.RFC3339))) // nil when absent or empty
+		after := p.QueryOr("after", nil, h.Optional(h.Time(time.RFC3339))) // nil when absent or empty
 		// README end
 		return after
 	}, func(_ context.Context, after *time.Time) (string, error) {
